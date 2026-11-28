@@ -477,7 +477,34 @@ function creditoEnMora(cred){
   return (cred.tabla||[]).some(c=>!c.pagado && diasMora(c.fechaVenc)>0);
 }
 function saldoCredito(cred){
-  return round2((cred.tabla||[]).filter(c=>!c.pagado).reduce((a,c)=>a+c.capital,0));
+  // Capital pendiente: cuotas sin pagar, menos la parte de capital de los abonos parciales ya realizados.
+  return round2((cred.tabla||[]).filter(c=>!c.pagado).reduce((a,c)=>{
+    const frac = c.cuota>0 ? Math.min(1, (Number(c.abonado)||0)/c.cuota) : 0;
+    return a + c.capital*(1-frac);
+  },0));
+}
+// Total de las cuotas del crédito (capital + interés). Si aún no tiene tabla, se proyecta con el monto, la tasa y el plazo.
+function totalConInteresCredito(c){
+  const tabla = (c.tabla && c.tabla.length) ? c.tabla : ((c.monto>0 && c.plazoMeses>0) ? calcularAmortizacion(c.monto, c.tasaInteres, c.plazoMeses, todayISO()) : []);
+  if(!tabla.length) return round2(Number(c.monto)||0);
+  return round2(tabla.reduce((a,t)=>a+(Number(t.cuota)||0),0));
+}
+// Interés total = lo que se paga en cuotas menos el monto del crédito (así monto + interés cuadra con las cuotas).
+function interesTotalCredito(c){
+  return Math.max(0, round2(totalConInteresCredito(c) - (Number(c.monto)||0)));
+}
+// Lo ya pagado: cuotas completas + abonos parciales de las cuotas que aún no se completan.
+function totalPagadoCredito(c){
+  return round2((c.tabla||[]).reduce((a,t)=>a + (t.pagado ? (Number(t.cuota)||0) : Math.min(Number(t.abonado)||0, Number(t.cuota)||0)),0));
+}
+// Saldo pendiente (capital + interés) = lo que aún debe el socio, descontando cuotas pagadas Y abonos parciales.
+function saldoPendienteCredito(c){
+  if(!c.tabla || !c.tabla.length) return totalConInteresCredito(c);
+  return round2(c.tabla.reduce((a,t)=>{
+    if(t.pagado) return a;
+    const cuota = Number(t.cuota)||0;
+    return a + cuota - Math.min(Number(t.abonado)||0, cuota);
+  },0));
 }
 // Mora neta pendiente de cobro: mora base, menos lo ya condonado y menos lo ya cobrado manualmente.
 function totalMoraCredito(cred){
@@ -1256,12 +1283,13 @@ function renderCreditosTabla(){
     return true;
   }).sort((a,b)=>b.fechaSolicitud.localeCompare(a.fechaSolicitud));
   if(!list.length){ wrap.innerHTML = `<div class="empty"><div class="big">Sin resultados</div>No hay creditos en esta categoria.</div>`; return; }
-  wrap.innerHTML = `<div class="table-wrap"><table><thead><tr><th></th><th>N</th><th>Solicitante</th><th>Monto</th><th>Plazo</th><th>Tasa</th><th>Mora</th><th>Estado</th><th></th></tr></thead><tbody>
+  wrap.innerHTML = `<div class="table-wrap"><table><thead><tr><th></th><th>N</th><th>Solicitante</th><th>Monto del crédito</th><th>Interés</th><th>Monto + interés</th><th>Saldo pendiente</th><th>Plazo</th><th>Tasa</th><th>Mora</th><th>Estado</th><th></th></tr></thead><tbody>
   ${list.map(c=>{
     const s = socioById(c.solicitanteId);
     const sem = creditoSemaforo(c);
     const mora = totalMoraCredito(c);
-    return `<tr><td>${c.estado==='desembolsado'?semaforoDot(sem):''}</td><td>#${c.numero}</td><td>${esc(s?s.nombres:'-')}</td><td>${fmt(c.monto)}</td><td>${c.plazoMeses} meses</td><td>${c.tasaInteres}%</td>
+    return `<tr><td>${c.estado==='desembolsado'?semaforoDot(sem):''}</td><td>#${c.numero}</td><td>${esc(s?s.nombres:'-')}</td><td>${fmt(c.monto)}</td><td>${fmt(interesTotalCredito(c))}</td><td>${fmt(totalConInteresCredito(c))}</td>
+    <td><strong>${c.estado==='desembolsado'?fmt(saldoPendienteCredito(c)):(c.estado==='cancelado'?fmt(0):'—')}</strong></td><td>${c.plazoMeses} meses</td><td>${c.tasaInteres}%</td>
     <td>${mora>0?`<strong style="color:var(--rojo)">${fmt(mora)}</strong>`:'-'}</td>
     <td>${estadoBadge(c.estado, sem)}</td>
     <td><button class="btn btn-sm btn-ghost" onclick="openCreditoDetalle('${c.id}')">Ver</button></td></tr>`;
@@ -1384,9 +1412,14 @@ function openCreditoDetalle(id){
   const s = socioById(c.solicitanteId);
   const sem = creditoSemaforo(c);
   let body = `
+    <div class="grid grid-3" style="margin-bottom:10px">
+      <div class="stat-card"><div class="lbl">Monto del crédito</div><div class="val" style="font-size:19px">${fmt(c.monto)}</div></div>
+      <div class="stat-card"><div class="lbl">Interés</div><div class="val" style="font-size:19px">${fmt(interesTotalCredito(c))}</div></div>
+      <div class="stat-card"><div class="lbl">Monto + interés</div><div class="val" style="font-size:19px">${fmt(totalConInteresCredito(c))}</div></div>
+    </div>
     <div class="grid grid-3" style="margin-bottom:14px">
-      <div class="stat-card"><div class="lbl">Monto</div><div class="val" style="font-size:19px">${fmt(c.monto)}</div></div>
-      <div class="stat-card"><div class="lbl">Saldo pendiente</div><div class="val" style="font-size:19px">${fmt(saldoCredito(c))}</div></div>
+      <div class="stat-card"><div class="lbl">Pagado (cuotas + abonos)</div><div class="val" style="font-size:19px">${fmt(totalPagadoCredito(c))}</div></div>
+      <div class="stat-card"><div class="lbl">Saldo pendiente</div><div class="val" style="font-size:19px">${fmt(saldoPendienteCredito(c))}</div><div class="sub">Capital + interés, ya descontados cuotas y abonos</div></div>
       <div class="stat-card ${totalMoraCredito(c)>0?'warn':''}"><div class="lbl">Mora pendiente de cobro</div><div class="val" style="font-size:19px">${fmt(totalMoraCredito(c))}</div></div>
     </div>
     <p><strong>Plazo:</strong> ${c.plazoMeses} meses &nbsp; <strong>Tasa:</strong> ${c.tasaInteres}% anual &nbsp; <strong>Destino:</strong> ${c.destino==='productivo'?'Productivo':'Consumo'}</p>
