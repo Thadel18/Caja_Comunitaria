@@ -303,6 +303,10 @@ const CFG_DEFAULT = {
   parroquia: 'Enokanqui',
   canton: 'La Joya de los Sachas',
   provincia: 'Orellana',
+  waCodigoPais: '593',
+  waPlantillaVerde: '',
+  waPlantillaAmarillo: '',
+  waPlantillaRojo: '',
   saldoIncluyePlazoFijo: 'si',
   saldoAjusteManual: 0,
   nombreGerente: 'Klever Tanguila',
@@ -347,11 +351,12 @@ function loadDB(){
       parsed.fondos = Object.assign({ social:0, desgravamen:0, riesgos:0 }, parsed.fondos||{});
       parsed.fondosMovimientos = parsed.fondosMovimientos||[];
       parsed.capitalComunitario = normalizarCapitalComunitario(parsed.capitalComunitario);
+      parsed.waLog = Array.isArray(parsed.waLog) ? parsed.waLog : [];
       parsed.ultimaModificacion = parsed.ultimaModificacion || new Date().toISOString();
       return parsed;
     }
   }catch(e){ console.error('Error cargando datos', e); }
-  return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
+  return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), waLog: [], config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
 }
 function saveDB(sinMarcarModificacion){
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
@@ -374,6 +379,7 @@ const TABS = [
   {id:'ahorros', label:'Ahorros', icon:'💧'},
   {id:'creditos', label:'Créditos', icon:'🌱'},
   {id:'multas', label:'Multas y Asambleas', icon:'⚖️'},
+  {id:'whatsapp', label:'Mensajes WhatsApp', icon:'💬'},
   {id:'fondos', label:'Fondos', icon:'💰'},
   {id:'documentos', label:'Documentos', icon:'📄'},
   {id:'config', label:'Configuración', icon:'⚙️'},
@@ -665,6 +671,7 @@ function render(){
     multas: renderMultas,
     fondos: renderFondos,
     balance: renderBalance,
+    whatsapp: renderWhatsApp,
     documentos: renderDocumentos,
     config: renderConfig,
     respaldo: renderRespaldo,
@@ -2163,6 +2170,191 @@ function refrescarBalanceSiVisible(){
   }, 250);
 }
 
+/* ================= MENSAJES POR WHATSAPP (al día / por vencer / vencidos) ================= */
+const WA_PLANTILLAS_DEF = {
+  verde: '¡Felicitaciones {nombre}! 🎉 Su crédito N° {numero} en la {caja} está al día. Gracias por su puntualidad: así crece nuestra caja comunitaria. Su próxima cuota es de {cuota} y vence el {fecha}. ¡Juntos por el futuro! — {tesorero}, Tesorería.',
+  amarillo: 'Estimado/a {nombre}, le recordamos que la cuota de {cuota} de su crédito N° {numero} vence el {fecha} ({dias}). Cancele a tiempo y evite la mora de {moraDiaria} por cada día de atraso (Art. 11 del Reglamento). Gracias por su compromiso. — {tesorero}, Tesorería {caja}.',
+  rojo: 'Estimado/a {nombre}, su crédito N° {numero} tiene un atraso de {dias} en la cuota vencida el {fecha}. Valor vencido: {vencido}. Mora acumulada hasta hoy: {mora} ({moraDiaria} por cada día de atraso, Art. 11). Los atrasos reiterados afectan su historial en la caja y pueden impedirle acceder a nuevos créditos (Art. 8, literal f). Le pedimos acercarse a cancelar o conversar con la directiva. — {tesorero}, Tesorería {caja}.'
+};
+const WA_DIAS_ENTRE_MENSAJES = { verde:30, amarillo:3, rojo:7 }; // para no repetir el mismo mensaje todos los días
+const WA_ETIQUETA = { verde:'Al día', amarillo:'Por vencer', rojo:'Vencido' };
+function waPlantilla(tipo){
+  const k = {verde:'waPlantillaVerde', amarillo:'waPlantillaAmarillo', rojo:'waPlantillaRojo'}[tipo];
+  return (DB.config[k]||'').trim() || WA_PLANTILLAS_DEF[tipo];
+}
+function waTelefono(tel){
+  let d = String(tel||'').replace(/\D/g,'');
+  if(!d) return '';
+  const cc = String(DB.config.waCodigoPais||'593').replace(/\D/g,'') || '593';
+  if(d.startsWith('00')) d = d.slice(2);
+  if(d.startsWith(cc) && d.length >= cc.length+8) return d;
+  if(d.startsWith('0')) d = d.slice(1);
+  return cc + d;
+}
+function waPendienteCuota(t){ return round2((Number(t.cuota)||0) - Math.min(Number(t.abonado)||0, Number(t.cuota)||0)); }
+function waNombreCaja(){
+  return String(DB.config.nombreCaja||'').replace(/["“”]/g,'').toLowerCase().split(/\s+/).filter(Boolean)
+    .map((w,i)=> (i>0 && ['de','y','del','la','el'].includes(w)) ? w : w.charAt(0).toUpperCase()+w.slice(1)).join(' ');
+}
+function waVariables(c, sem){
+  const s = socioById(c.solicitanteId) || {nombres:''};
+  const pendientes = (c.tabla||[]).filter(t=>!t.pagado);
+  const vencidas = pendientes.filter(t=>diasMora(t.fechaVenc)>0);
+  const base = sem==='rojo' ? (vencidas[0]||pendientes[0]) : pendientes[0];
+  let d = 0;
+  if(base){
+    d = sem==='rojo' ? diasMora(base.fechaVenc) : Math.max(0, Math.ceil((new Date(base.fechaVenc+'T00:00:00') - new Date(todayISO()+'T00:00:00'))/86400000));
+  }
+  const diasTxt = sem==='rojo' ? `${d} día${d===1?'':'s'}` : (d===0 ? 'vence hoy' : (d===1 ? 'vence mañana' : `faltan ${d} días`));
+  return {
+    nombre: s.nombres, numero: c.numero, caja: waNombreCaja(),
+    cuota: base ? fmt(waPendienteCuota(base)) : fmt(0),
+    fecha: base ? fechaLarga(base.fechaVenc) : '—',
+    dias: diasTxt,
+    vencido: fmt(round2(vencidas.reduce((a,t)=>a+waPendienteCuota(t),0))),
+    mora: fmt(totalMoraCredito(c)), moraDiaria: fmt(DB.config.moraDiaria),
+    saldo: fmt(saldoPendienteCredito(c)),
+    tesorero: DB.config.nombreTesorero||'Tesorería', gerente: DB.config.nombreGerente||''
+  };
+}
+function waMensaje(it){
+  const v = waVariables(it.c, it.sem);
+  return waPlantilla(it.sem).replace(/\{(\w+)\}/g, (m,k)=> (k in v) ? v[k] : m);
+}
+function waUltimoEnvio(creditoId, tipo){
+  return (DB.waLog||[]).filter(x=>x.creditoId===creditoId && (!tipo || x.tipo===tipo)).sort((a,b)=>(b.fecha+(b.hora||'')).localeCompare(a.fecha+(a.hora||'')))[0] || null;
+}
+function waItems(){
+  return DB.creditos.filter(c=>c.estado==='desembolsado').map(c=>{
+    const s = socioById(c.solicitanteId);
+    const sem = creditoSemaforo(c);
+    const tel = s ? waTelefono(s.telefono) : '';
+    const ultimo = waUltimoEnvio(c.id);
+    const ultimoMismo = waUltimoEnvio(c.id, sem);
+    let pendiente = !!tel;
+    if(pendiente && ultimoMismo){
+      const dias = Math.floor((new Date(todayISO()+'T00:00:00') - new Date(ultimoMismo.fecha+'T00:00:00'))/86400000);
+      pendiente = dias >= (WA_DIAS_ENTRE_MENSAJES[sem]||1);
+    }
+    return { c, s, sem, tel, ultimo, pendiente };
+  }).filter(x=>x.s && ['verde','amarillo','rojo'].includes(x.sem));
+}
+function waFiltra(it){
+  const f = window._waFiltro||'todos';
+  if(f!=='todos' && it.sem!==f) return false;
+  if(window._waSoloPend && !it.pendiente) return false;
+  return true;
+}
+function renderWhatsApp(main){
+  const items = waItems();
+  const n = k=>items.filter(x=>x.sem===k).length;
+  const sinTel = items.filter(x=>!x.tel).length;
+  const pend = items.filter(x=>x.pendiente).length;
+  if(!window._waFiltro) window._waFiltro = 'todos';
+  main.innerHTML = `
+    <div class="topbar">
+      <div><h2>Mensajes por WhatsApp</h2><p class="desc">Felicitación a quienes están al día, aviso a quienes están por vencer y recordatorio de mora a quienes están vencidos.</p></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-ghost" onclick="waEditarPlantillas()">✏️ Editar mensajes</button>
+        <button class="btn btn-gold" onclick="waIniciarCola()">▶ Enviar uno por uno (lista actual)</button>
+      </div>
+    </div>
+    <div class="helptext">💬 La app prepara el mensaje correcto para cada socio y <strong>abre WhatsApp con el texto listo</strong>; usted solo revisa y presiona "enviar" en WhatsApp. No se envía nada sin su confirmación. Para no repetir mensajes, cada tipo se vuelve a proponer pasados ${WA_DIAS_ENTRE_MENSAJES.verde} días (al día), ${WA_DIAS_ENTRE_MENSAJES.amarillo} días (por vencer) o ${WA_DIAS_ENTRE_MENSAJES.rojo} días (vencidos). Los teléfonos se toman de la ficha de cada socio.</div>
+    <div class="grid grid-4" style="margin-bottom:16px">
+      <div class="stat-card"><div class="lbl">${semaforoDot('verde')}Al día</div><div class="val">${n('verde')}</div><div class="sub">Se les felicita</div></div>
+      <div class="stat-card ${n('amarillo')?'warn':''}"><div class="lbl">${semaforoDot('amarillo')}Por vencer</div><div class="val">${n('amarillo')}</div><div class="sub">Se les anuncia el pago</div></div>
+      <div class="stat-card ${n('rojo')?'warn':''}"><div class="lbl">${semaforoDot('rojo')}Vencidos</div><div class="val">${n('rojo')}</div><div class="sub">Se les recuerda mora y recargos</div></div>
+      <div class="stat-card ${sinTel?'warn':''}"><div class="lbl">Sin teléfono</div><div class="val">${sinTel}</div><div class="sub">${pend} mensaje(s) pendiente(s) de enviar</div></div>
+    </div>
+    <div class="pill-nav" id="waPills">
+      ${[['todos','Todos'],['verde','🟢 Al día'],['amarillo','🟡 Por vencer'],['rojo','🔴 Vencidos']].map(([k,l])=>`<button class="${(window._waFiltro||'todos')===k?'active':''}" onclick="window._waFiltro='${k}';renderWhatsApp(document.getElementById('mainContent'))">${l}</button>`).join('')}
+      <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;margin-left:8px"><input type="checkbox" style="width:auto" ${window._waSoloPend?'checked':''} onchange="window._waSoloPend=this.checked;renderWhatsApp(document.getElementById('mainContent'))"> Solo pendientes de enviar</label>
+    </div>
+    <div id="waTabla"></div>`;
+  waRenderTabla();
+}
+function waRenderTabla(){
+  const wrap = document.getElementById('waTabla'); if(!wrap) return;
+  const lista = waItems().filter(waFiltra).sort((a,b)=>({rojo:0,amarillo:1,verde:2}[a.sem]-{rojo:0,amarillo:1,verde:2}[b.sem]));
+  if(!lista.length){ wrap.innerHTML = `<div class="empty"><div class="big">💬</div>No hay créditos en esta lista.</div>`; return; }
+  wrap.innerHTML = `<div class="table-wrap"><table><thead><tr><th></th><th>Socio</th><th>Teléfono</th><th>Crédito</th><th>Situación</th><th>Último mensaje</th><th></th></tr></thead><tbody>
+  ${lista.map(it=>{
+    const v = waVariables(it.c, it.sem);
+    const sit = it.sem==='rojo' ? `Vencido hace ${v.dias}` : (it.sem==='amarillo' ? `Cuota ${v.cuota}: ${v.dias}` : `Al día · próxima cuota ${v.cuota}`);
+    const ult = it.ultimo ? `${fmtDate(it.ultimo.fecha)} (${WA_ETIQUETA[it.ultimo.tipo]||it.ultimo.tipo})` : 'Nunca';
+    return `<tr><td>${semaforoDot(it.sem)}</td><td><strong>${esc(it.s.nombres)}</strong></td>
+      <td>${it.tel?esc('+'+it.tel):'<span class="badge bad">Sin teléfono</span>'}</td><td>#${it.c.numero}</td><td style="font-size:12.5px">${esc(sit)}</td>
+      <td style="font-size:12.5px">${esc(ult)} ${it.pendiente?'<span class="badge warn">Pendiente</span>':(it.tel?'<span class="badge ok">Al día con el envío</span>':'')}</td>
+      <td style="white-space:nowrap">${it.tel?`<button class="btn btn-sm btn-primary" onclick="waAbrirMensaje('${it.c.id}')">💬 Mensaje</button>`:`<button class="btn btn-sm btn-ghost" onclick="goTab('socios');setTimeout(()=>openSocioForm(socioById('${it.s.id}')),50)">Agregar teléfono</button>`}</td></tr>`;
+  }).join('')}
+  </tbody></table></div>`;
+}
+function waAbrirMensaje(creditoId, enCola){
+  const it = waItems().find(x=>x.c.id===creditoId); if(!it) return;
+  if(!enCola) window._waCola = null;
+  const q = window._waCola;
+  const texto = waMensaje(it);
+  showModal(`Mensaje para ${it.s.nombres}`, `${WA_ETIQUETA[it.sem]} · Crédito #${it.c.numero} · WhatsApp +${it.tel}${q?` · Mensaje ${q.i+1} de ${q.ids.length}`:''}`, `
+    <div class="field"><label>Revise o ajuste el texto antes de enviar</label><textarea id="waTexto" style="min-height:190px">${esc(texto)}</textarea></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-primary" onclick="waEnviar('${it.c.id}')">📲 Abrir WhatsApp${q?' y pasar al siguiente':''}</button>
+      <button class="btn btn-ghost" onclick="waCopiar()">📋 Copiar mensaje</button>
+      ${q?`<button class="btn btn-ghost" onclick="waSiguiente()">Saltar →</button><button class="btn btn-danger" onclick="waCancelarCola()">Detener</button>`:''}
+    </div>
+    <p class="hint" style="margin-top:10px">Se abrirá WhatsApp con este texto. Usted confirma el envío con el botón de enviar de WhatsApp.</p>
+  `, null, true);
+}
+function waCopiar(){
+  const t = (document.getElementById('waTexto')||{}).value||'';
+  if(navigator.clipboard) navigator.clipboard.writeText(t).then(()=>toast('Mensaje copiado')).catch(()=>toast('No se pudo copiar','err'));
+  else toast('Seleccione el texto y cópielo manualmente','err');
+}
+function waEnviar(creditoId){
+  const it = waItems().find(x=>x.c.id===creditoId); if(!it) return;
+  if(!it.tel){ toast('Este socio no tiene teléfono registrado','err'); return; }
+  const texto = (document.getElementById('waTexto')||{}).value || waMensaje(it);
+  window.open(`https://wa.me/${it.tel}?text=${encodeURIComponent(texto)}`, '_blank');
+  DB.waLog.push({id:uid('wa'), creditoId, socioId:it.s.id, tipo:it.sem, fecha:todayISO(), hora:new Date().toTimeString().slice(0,5)});
+  saveDB();
+  if(window._waCola){ waSiguiente(); }
+  else { closeModal(); toast('Mensaje preparado en WhatsApp — recuerde presionar enviar'); waRenderTabla(); const m=document.getElementById('mainContent'); if(currentTab==='whatsapp') renderWhatsApp(m); }
+}
+function waIniciarCola(){
+  const lista = waItems().filter(waFiltra).filter(x=>x.pendiente && x.tel).sort((a,b)=>({rojo:0,amarillo:1,verde:2}[a.sem]-{rojo:0,amarillo:1,verde:2}[b.sem]));
+  if(!lista.length){ toast('No hay mensajes pendientes en esta lista','err'); return; }
+  window._waCola = { ids: lista.map(x=>x.c.id), i:0 };
+  waMostrarCola();
+}
+function waMostrarCola(){
+  const q = window._waCola; if(!q) return;
+  if(q.i >= q.ids.length){ window._waCola = null; closeModal(); toast('Terminó la lista de mensajes'); if(currentTab==='whatsapp') renderWhatsApp(document.getElementById('mainContent')); return; }
+  waAbrirMensaje(q.ids[q.i], true);
+}
+function waSiguiente(){ if(!window._waCola) return; window._waCola.i++; closeModal(); waMostrarCola(); }
+function waCancelarCola(){ window._waCola = null; closeModal(); if(currentTab==='whatsapp') renderWhatsApp(document.getElementById('mainContent')); }
+function waEditarPlantillas(){
+  showModal('Editar los mensajes de WhatsApp', 'Puede cambiar el texto; las palabras entre llaves se reemplazan solas con los datos de cada socio.', `
+    <form id="waPlantForm">
+      <div class="field"><label>🟢 Al día (felicitación)</label><textarea name="verde" style="min-height:110px">${esc(waPlantilla('verde'))}</textarea></div>
+      <div class="field"><label>🟡 Por vencer (anuncio de pago)</label><textarea name="amarillo" style="min-height:110px">${esc(waPlantilla('amarillo'))}</textarea></div>
+      <div class="field"><label>🔴 Vencido (recordatorio, mora y recargos)</label><textarea name="rojo" style="min-height:130px">${esc(waPlantilla('rojo'))}</textarea></div>
+      <div class="field"><label>Código de país para los teléfonos</label><input name="pais" value="${esc(DB.config.waCodigoPais||'593')}"><div class="hint">Ecuador: 593. Los números que empiezan con 0 (ej. 0991234567) se convierten solos.</div></div>
+      <div class="helptext">Palabras disponibles: {nombre} {numero} {cuota} {fecha} {dias} {vencido} {mora} {moraDiaria} {saldo} {caja} {tesorero} {gerente}</div>
+    </form>
+    <div class="modal-actions" style="justify-content:flex-start"><button class="btn btn-ghost btn-sm" onclick="waRestablecerPlantillas()">↩ Volver a los textos originales</button></div>
+  `, ()=>{
+    const f = document.getElementById('waPlantForm'); const d = Object.fromEntries(new FormData(f).entries());
+    DB.config.waPlantillaVerde = (d.verde||'').trim(); DB.config.waPlantillaAmarillo = (d.amarillo||'').trim(); DB.config.waPlantillaRojo = (d.rojo||'').trim();
+    DB.config.waCodigoPais = (d.pais||'593').replace(/\D/g,'') || '593';
+    saveDB(); toast('Mensajes guardados'); if(currentTab==='whatsapp') renderWhatsApp(document.getElementById('mainContent')); return true;
+  });
+}
+function waRestablecerPlantillas(){
+  if(!confirm('¿Volver a los textos originales de los tres mensajes?')) return;
+  DB.config.waPlantillaVerde = ''; DB.config.waPlantillaAmarillo = ''; DB.config.waPlantillaRojo = '';
+  saveDB(); closeModal(); toast('Textos originales restablecidos'); waEditarPlantillas();
+}
+
 /* ================= DOCUMENTOS (índice) ================= */
 function renderDocumentos(main){
   main.innerHTML = `
@@ -2578,6 +2770,7 @@ function aplicarDBRemota(nuevaDB){
   nuevaDB.movAhorros = nuevaDB.movAhorros||[]; nuevaDB.multas = nuevaDB.multas||[];
   nuevaDB.fondos = Object.assign({social:0,desgravamen:0,riesgos:0}, nuevaDB.fondos||{});
   nuevaDB.fondosMovimientos = nuevaDB.fondosMovimientos||[];
+  nuevaDB.waLog = Array.isArray(nuevaDB.waLog) ? nuevaDB.waLog : (DB.waLog||[]);
   nuevaDB.capitalComunitario = Array.isArray(nuevaDB.capitalComunitario) ? normalizarCapitalComunitario(nuevaDB.capitalComunitario) : normalizarCapitalComunitario(DB.capitalComunitario);
   DB = nuevaDB;
   saveDB(true);
@@ -2744,7 +2937,7 @@ function reiniciarDatosOperativos(){
   const confirmacion = prompt('Para confirmar, escriba la palabra BORRAR (en mayúsculas):');
   if(confirmacion !== 'BORRAR'){ toast('No se realizaron cambios — el texto no coincidió','err'); return; }
   DB.socios = []; DB.creditos = []; DB.ahorros = []; DB.movAhorros = []; DB.multas = [];
-  DB.fondos = { social:0, desgravamen:0, riesgos:0 }; DB.fondosMovimientos = [];
+  DB.fondos = { social:0, desgravamen:0, riesgos:0 }; DB.fondosMovimientos = []; DB.waLog = [];
   DB.capitalComunitario = normalizarCapitalComunitario(DB.capitalComunitario).map(t=>({id:t.id, nombre:t.nombre, aportes:[], incluirEnSaldo:t.incluirEnSaldo}));
   saveDB(); toast('Datos borrados — la app está lista para socios reales'); render();
 }
@@ -2776,6 +2969,7 @@ function restaurarRespaldo(){
       DB.movAhorros = DB.movAhorros||[]; DB.multas = DB.multas||[]; DB.fondos = DB.fondos||{social:0,desgravamen:0,riesgos:0};
       DB.fondosMovimientos = DB.fondosMovimientos||[];
       DB.capitalComunitario = normalizarCapitalComunitario(DB.capitalComunitario);
+      DB.waLog = Array.isArray(DB.waLog) ? DB.waLog : [];
       saveDB(); toast('Datos restaurados correctamente'); render();
     }catch(err){ toast('Archivo inválido','err'); }
   };
