@@ -352,11 +352,12 @@ function loadDB(){
       parsed.fondosMovimientos = parsed.fondosMovimientos||[];
       parsed.capitalComunitario = normalizarCapitalComunitario(parsed.capitalComunitario);
       parsed.waLog = Array.isArray(parsed.waLog) ? parsed.waLog : [];
+      parsed.asambleas = Array.isArray(parsed.asambleas) ? parsed.asambleas : [];
       parsed.ultimaModificacion = parsed.ultimaModificacion || new Date().toISOString();
       return parsed;
     }
   }catch(e){ console.error('Error cargando datos', e); }
-  return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), waLog: [], config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
+  return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), waLog: [], asambleas: [], config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
 }
 function saveDB(sinMarcarModificacion){
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
@@ -380,6 +381,7 @@ const TABS = [
   {id:'creditos', label:'Créditos', icon:'🌱'},
   {id:'multas', label:'Multas y Asambleas', icon:'⚖️'},
   {id:'whatsapp', label:'Mensajes WhatsApp', icon:'💬'},
+  {id:'archivo', label:'Reglamento y Actas', icon:'📚'},
   {id:'fondos', label:'Fondos', icon:'💰'},
   {id:'documentos', label:'Documentos', icon:'📄'},
   {id:'config', label:'Configuración', icon:'⚙️'},
@@ -489,9 +491,105 @@ function saldoCredito(cred){
     return a + c.capital*(1-frac);
   },0));
 }
+/* ---------- Formas de pago del crédito (según lo que solicita el cliente) ---------- */
+const MODALIDADES = {
+  frances: 'Cuotas mensuales — sistema francés',
+  unica: 'Una sola cuota al vencer el plazo — interés simple',
+  gracia: 'Con periodo de gracia y luego cuotas mensuales — sistema francés'
+};
+function sumarMeses(fechaISO, meses){ const d = new Date(fechaISO+'T00:00:00'); d.setMonth(d.getMonth()+meses); return d.toISOString().slice(0,10); }
+function mesesTotalesCredito(c){
+  const m = Number(c.plazoMeses)||0;
+  return (c.modalidad==='gracia') ? m + (Number(c.mesesGracia)||0) : m;
+}
+function textoModalidad(c){
+  if(c.modalidad==='unica') return `Una sola cuota al vencer el plazo (${c.plazoMeses} meses), interés simple del ${c.tasaInteres}% anual`;
+  if(c.modalidad==='gracia'){
+    const g = Number(c.mesesGracia)||0;
+    return `${g} mes(es) de gracia (${c.tratoGracia==='soloInteres'?'se paga solo el interés mensual':'el interés se suma al capital'}) y luego ${c.plazoMeses} cuotas mensuales, sistema francés al ${c.tasaInteres}% anual`;
+  }
+  return `Cuotas mensuales, sistema francés al ${c.tasaInteres}% anual`;
+}
+function generarTablaCredito(c, fechaInicio){
+  const monto = Number(c.monto)||0, tasa = Number(c.tasaInteres)||0, plazo = Number(c.plazoMeses)||0;
+  const mod = c.modalidad || 'frances';
+  const fila = (n, venc, cuota, capital, interes, saldo)=>({numero:n, fechaVenc:venc, cuota:round2(cuota), capital:round2(capital), interes:round2(interes), saldo:round2(Math.max(0,saldo)), pagado:false, fechaPago:null, moraPagada:0});
+  if(mod==='unica'){
+    const interes = monto*(tasa/100)*(plazo/12);
+    return [ fila(1, sumarMeses(fechaInicio, plazo), monto+interes, monto, interes, 0) ];
+  }
+  if(mod==='gracia'){
+    const g = Math.max(0, Math.round(Number(c.mesesGracia)||0));
+    const i = (tasa/100)/12;
+    if(c.tratoGracia==='soloInteres'){
+      const filas = [];
+      for(let k=1;k<=g;k++){ const it = monto*i; filas.push(fila(k, sumarMeses(fechaInicio,k), it, 0, it, monto)); }
+      const fr = calcularAmortizacion(monto, tasa, plazo, sumarMeses(fechaInicio, g));
+      fr.forEach(r=>{ r.numero += g; filas.push(r); });
+      return filas;
+    }
+    // El interés de los meses de gracia se suma al capital; luego sistema francés sobre ese nuevo capital.
+    const P = monto*Math.pow(1+i, g);
+    const fr = calcularAmortizacion(P, tasa, plazo, sumarMeses(fechaInicio, g));
+    const fCap = P>0 ? monto/P : 1;
+    const filasG = fr.map(r=>Object.assign({}, r, { capital: round2(r.capital*fCap), interes: round2(r.cuota - r.capital*fCap), saldo: round2(r.saldo*fCap) }));
+    // Ajuste de centavos: que el capital de todas las cuotas sume exactamente el monto del crédito.
+    const dif = round2(monto - filasG.reduce((a,r)=>a+r.capital,0));
+    if(filasG.length && dif!==0){ const ult = filasG[filasG.length-1]; ult.capital = round2(ult.capital+dif); ult.interes = round2(ult.cuota-ult.capital); ult.saldo = 0; }
+    return filasG;
+  }
+  return calcularAmortizacion(monto, tasa, plazo, fechaInicio);
+}
+function modalidadCamposHTML(c){
+  c = c || {};
+  const mod = c.modalidad || 'frances';
+  return `<div class="field"><label>Forma de pago solicitada por el cliente</label>
+    <select name="modalidad" onchange="modalidadCambio(this.form)">
+      ${Object.entries(MODALIDADES).map(([k,v])=>`<option value="${k}" ${mod===k?'selected':''}>${v}</option>`).join('')}
+    </select><div class="hint" id="modalidadHint"></div></div>
+  <div class="grid grid-2" id="graciaWrap" style="${mod==='gracia'?'':'display:none'}">
+    <div class="field"><label>Meses de gracia</label><input type="number" min="1" max="24" name="mesesGracia" value="${c.mesesGracia||3}"></div>
+    <div class="field"><label>Interés durante la gracia</label><select name="tratoGracia"><option value="capitaliza" ${c.tratoGracia!=='soloInteres'?'selected':''}>Se suma al capital</option><option value="soloInteres" ${c.tratoGracia==='soloInteres'?'selected':''}>Se paga solo el interés cada mes</option></select></div>
+  </div>
+  <div class="helptext" id="credPreviewBox" style="background:var(--rio-100)">Complete el monto y el plazo para ver el cálculo.</div>`;
+}
+function modalidadCambio(form){
+  const w = form.querySelector('#graciaWrap'); if(w) w.style.display = form.elements.modalidad.value==='gracia' ? '' : 'none';
+  credPreview(form);
+}
+function credLeerCondiciones(form){
+  const d = Object.fromEntries(new FormData(form).entries());
+  const mod = d.modalidad || 'frances';
+  return { monto:Number(d.monto)||0, plazoMeses:Number(d.plazoMeses)||0, tasaInteres:Number(d.tasaInteres)||0, modalidad:mod,
+           mesesGracia: mod==='gracia' ? (Number(d.mesesGracia)||0) : 0, tratoGracia: d.tratoGracia||'capitaliza' };
+}
+function credPreview(form){
+  if(!form) return;
+  const box = form.querySelector('#credPreviewBox'); if(!box) return;
+  const c = credLeerCondiciones(form);
+  const hint = form.querySelector('#modalidadHint');
+  if(hint) hint.textContent = {
+    frances: 'El socio paga una cuota mensual igual (capital + interés).',
+    unica: 'El socio paga todo (capital + interés simple) en una sola cuota al cumplirse el plazo.',
+    gracia: 'Durante los meses de gracia no hay cuotas de capital; luego paga cuotas mensuales iguales (sistema francés) por los meses del plazo.'
+  }[c.modalidad];
+  if(!(c.monto>0 && c.plazoMeses>0)){ box.textContent = 'Complete el monto y el plazo para ver el cálculo.'; return; }
+  const t = generarTablaCredito(c, todayISO());
+  const total = round2(t.reduce((a,x)=>a+x.cuota,0)); const interes = round2(total - c.monto);
+  let txt;
+  if(c.modalidad==='unica') txt = `Pago único de <strong>${fmt(t[0].cuota)}</strong> el ${fmtDate(t[0].fechaVenc)} si se entrega hoy (capital ${fmt(c.monto)} + interés simple ${fmt(interes)}).`;
+  else if(c.modalidad==='gracia'){
+    const g = c.mesesGracia;
+    txt = c.tratoGracia==='soloInteres'
+      ? `Durante ${g} mes(es) paga solo el interés de <strong>${fmt(t[0].cuota)}</strong> al mes; luego ${c.plazoMeses} cuotas de <strong>${fmt(t[g]?t[g].cuota:0)}</strong>.`
+      : `Sin cuotas durante ${g} mes(es) de gracia; luego ${t.length} cuotas mensuales de <strong>${fmt(t[0].cuota)}</strong> (el interés de la gracia se suma al capital).`;
+  } else txt = `Cuota mensual de <strong>${fmt(t[0].cuota)}</strong> durante ${t.length} mes(es).`;
+  box.innerHTML = `${txt}<br>Total a pagar: <strong>${fmt(total)}</strong> · Interés total: <strong>${fmt(interes)}</strong>`;
+}
+
 // Total de las cuotas del crédito (capital + interés). Si aún no tiene tabla, se proyecta con el monto, la tasa y el plazo.
 function totalConInteresCredito(c){
-  const tabla = (c.tabla && c.tabla.length) ? c.tabla : ((c.monto>0 && c.plazoMeses>0) ? calcularAmortizacion(c.monto, c.tasaInteres, c.plazoMeses, todayISO()) : []);
+  const tabla = (c.tabla && c.tabla.length) ? c.tabla : ((c.monto>0 && c.plazoMeses>0) ? generarTablaCredito(c, todayISO()) : []);
   if(!tabla.length) return round2(Number(c.monto)||0);
   return round2(tabla.reduce((a,t)=>a+(Number(t.cuota)||0),0));
 }
@@ -529,8 +627,8 @@ function registrarCobroMoraManual(credId){
   c.historialMora = c.historialMora||[];
   c.historialMora.push({id:uid('hm'), fecha:todayISO(), tipo:'cobro', monto:val, motivo:'Cobro de mora registrado manualmente'});
   // Distribución según Art. 15: 50% fondo de crédito (no se lleva registro aparte), 25% riesgos, 25% fondo social
-  registrarMovimientoFondo('social', 'ingreso', val*0.25, `Distribución de mora cobrada — crédito #${c.numero}`);
-  registrarMovimientoFondo('riesgos', 'ingreso', val*0.25, `Distribución de mora cobrada — crédito #${c.numero}`);
+  registrarMovimientoFondo('social', 'ingreso', val*0.25, `Distribución de mora cobrada — crédito #${c.numero}`, c.solicitanteId);
+  registrarMovimientoFondo('riesgos', 'ingreso', val*0.25, `Distribución de mora cobrada — crédito #${c.numero}`, c.solicitanteId);
   saveDB(); toast('Cobro de mora registrado'); openCreditoDetalle(credId);
 }
 function condonarMora(credId){
@@ -613,12 +711,12 @@ function totalMovAhorro(tipo){
 }
 
 /* ---------- Fondos: ingresos, egresos y saldo (Art. 14 y 15) ---------- */
-function registrarMovimientoFondo(fondo, tipo, monto, concepto){
+function registrarMovimientoFondo(fondo, tipo, monto, concepto, socioId){
   monto = round2(Math.abs(Number(monto)||0));
   if(monto<=0) return;
   DB.fondos[fondo] = round2((DB.fondos[fondo]||0) + (tipo==='egreso'? -monto : monto));
   DB.fondosMovimientos = DB.fondosMovimientos||[];
-  DB.fondosMovimientos.push({id:uid('fm'), fondo, tipo, monto, concepto:concepto||'', fecha:todayISO()});
+  DB.fondosMovimientos.push({id:uid('fm'), fondo, tipo, monto, concepto:concepto||'', fecha:todayISO(), socioId:socioId||null});
 }
 function registrarEgresoFondo(fondo){
   const nombres = {social:'Fondo Social', desgravamen:'Fondo de Desgravamen', riesgos:'Fondo de Gestión de Riesgos'};
@@ -672,6 +770,7 @@ function render(){
     fondos: renderFondos,
     balance: renderBalance,
     whatsapp: renderWhatsApp,
+    archivo: renderArchivo,
     documentos: renderDocumentos,
     config: renderConfig,
     respaldo: renderRespaldo,
@@ -704,6 +803,7 @@ function renderDashboard(main){
     <div class="topbar">
       <div><h2>Panel General</h2><p class="desc">Resumen en tiempo real de la ${esc(DB.config.nombreCaja)}, comunidad ${esc(DB.config.comunidad)}.</p></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-gold" onclick="goTab('archivo')">📚 Reglamento y Actas</button>
         <button class="btn" style="background:var(--verde-900);color:#fff" onclick="openSaldoDetalle()">💵 SALDO: ${fmt(calcularSaldoDisponible().total)}</button>
         <button class="btn btn-primary" onclick="goTab('socios');setTimeout(()=>openSocioForm(),50)">+ Nuevo socio</button>
         <button class="btn btn-gold" onclick="goTab('creditos');setTimeout(()=>openCreditoForm(),50)">+ Nueva solicitud</button>
@@ -713,7 +813,7 @@ function renderDashboard(main){
     <h3 style="margin:0 0 10px">Socios, aportes y ahorro</h3>
     <div class="grid grid-4" style="margin-bottom:18px">
       <div class="stat-card"><div class="lbl">Socios activos</div><div class="val">${activos}</div><div class="sub">${DB.socios.length} registrados en total</div></div>
-      <div class="stat-card"><div class="lbl">Aportes de capital</div><div class="val">${fmt(capital)}</div><div class="sub">Capital social acumulado</div></div>
+      <div class="stat-card" style="cursor:pointer;border-color:var(--oro-500)" onclick="openCapitalTotalDetalle()" title="Ver cómo cuadra el capital total"><div class="lbl">💰 Capital total</div><div class="val">${fmt(round2(capital+totalCapitalComunitario()))}</div><div class="sub">Socios ${fmt(capital)} + comunitario ${fmt(totalCapitalComunitario())} · <strong>ver cuadre →</strong></div></div>
       <div class="stat-card"><div class="lbl">Ahorro voluntario</div><div class="val">${fmt(ahorroVoluntario)}</div><div class="sub">${DB.ahorros.filter(a=>a.tipo==='voluntario'&&a.estado!=='cerrado').length} cuentas</div></div>
       <div class="stat-card"><div class="lbl">Ahorro a plazo fijo</div><div class="val">${fmt(ahorroPlazo)}</div><div class="sub">${DB.ahorros.filter(a=>a.tipo==='plazo'&&a.estado!=='cerrado').length} cuentas</div></div>
     </div>
@@ -943,7 +1043,7 @@ function eliminarSocio(id){
   }
   if(!confirm(msg)) return;
   // revertir aportes al fondo de desgravamen de los créditos que se van a borrar
-  cred.forEach(c=>{ if(c.aporteDesgravamen) registrarMovimientoFondo('desgravamen','egreso', c.aporteDesgravamen, `Reversión por eliminación del socio ${s.nombres} (crédito #${c.numero})`); });
+  cred.forEach(c=>{ if(c.aporteDesgravamen) registrarMovimientoFondo('desgravamen','egreso', c.aporteDesgravamen, `Reversión por eliminación del socio ${s.nombres} (crédito #${c.numero})`, s.id); });
   DB.creditos = DB.creditos.filter(c=>c.solicitanteId!==id);
   const ahorroIds = ahorrosSocio.map(a=>a.id);
   DB.ahorros = DB.ahorros.filter(a=>a.socioId!==id);
@@ -1086,6 +1186,47 @@ function calcularSaldoDisponible(){
   items.push({label:'Capital prestado que aún no se ha cobrado', valor: capitalPrestadoPendiente(), signo:-1});
   const total = round2(items.reduce((a,i)=>a+i.signo*i.valor,0));
   return {items, total};
+}
+function cuadreCapitalTotal(){
+  const capSoc = totalCapitalSocial(), capCom = totalCapitalComunitario();
+  const capTotal = round2(capSoc + capCom);
+  const cartera = capitalPrestadoPendiente();
+  const saldo = calcularSaldoDisponible().total;
+  const plazo = DB.config.saldoIncluyePlazoFijo!=='no' ? ahorroPlazoParaCreditos() : 0;
+  const interesCob = interesCobradoCreditos();
+  const mora50 = moraCobradaParaFondoCredito();
+  const ajuste = Number(DB.config.saldoAjusteManual)||0;
+  const comExcluido = round2(capCom - capitalComunitarioParaSaldo());
+  const colocadoDisponible = round2(cartera + saldo);
+  const calculado = round2(colocadoDisponible - plazo - interesCob - mora50 - ajuste + comExcluido);
+  return { capSoc, capCom, capTotal, cartera, saldo, plazo, interesCob, mora50, ajuste, comExcluido, colocadoDisponible, calculado, diferencia: round2(capTotal - calculado) };
+}
+function openCapitalTotalDetalle(){
+  const q = cuadreCapitalTotal();
+  const fila = (txt, v, signo, fuerte)=>`<tr><td>${signo?`<span style="display:inline-block;width:16px">${signo}</span>`:''}${fuerte?`<strong>${txt}</strong>`:txt}</td><td style="text-align:right">${fuerte?`<strong>${fmt(v)}</strong>`:fmt(v)}</td></tr>`;
+  const cuadra = Math.abs(q.diferencia) < 0.01;
+  showModal('Capital total y su cuadre', 'Capital total = aporte de los socios + capital social comunitario. Abajo se ve dónde está ese capital hoy: créditos en movimiento y saldo disponible.', `
+    <div class="stat-card" style="margin-bottom:12px"><div class="lbl">Capital total</div><div class="val" style="font-size:30px">${fmt(q.capTotal)}</div></div>
+    <div class="table-wrap" style="margin-bottom:14px"><table><tbody>
+      ${fila('Capital social de los socios', q.capSoc, '')}
+      ${fila('Capital social comunitario', q.capCom, '＋')}
+      ${fila('CAPITAL TOTAL', q.capTotal, '＝', true)}
+    </tbody></table></div>
+    <h4 style="margin:0 0 6px">¿Dónde está el capital hoy?</h4>
+    <div class="table-wrap"><table><tbody>
+      ${fila('Créditos en movimiento (capital prestado que falta cobrar)', q.cartera, '＋')}
+      ${fila('Saldo disponible para créditos', q.saldo, '＋')}
+      ${fila('Total colocado + disponible', q.colocadoDisponible, '＝', true)}
+      ${fila('Ahorro a plazo fijo que ayuda a financiar créditos', q.plazo, '－')}
+      ${fila('Interés cobrado: cartera de interés, se acumula para capitalizar después del año calendario', q.interesCob, '－')}
+      ${fila('Mora cobrada destinada al fondo de crédito (50%)', q.mora50, '－')}
+      ${q.ajuste ? fila('Ajuste manual del saldo', Math.abs(q.ajuste), q.ajuste>0?'－':'＋') : ''}
+      ${q.comExcluido ? fila('Capital comunitario que no cuenta para créditos (ej.: bienes)', q.comExcluido, '＋') : ''}
+      ${fila('CAPITAL TOTAL según los movimientos', q.calculado, '＝', true)}
+    </tbody></table></div>
+    <div class="helptext" style="margin-top:12px;${cuadra?'':'background:#FBEBD9'}">${cuadra?'✔ El capital total <strong>cuadra</strong> con los créditos en movimiento y el saldo existente al día.':`⚠️ Hay una diferencia de ${fmt(q.diferencia)}.`}
+      <br>Los intereses cobrados (${fmt(q.interesCob)}) no aumentan el capital: se acumulan en la cartera de interés y la Asamblea los capitaliza después del año calendario. Interés aún por cobrar: ${fmt(interesPorCobrarCreditos())}.</div>
+  `, null, true);
 }
 function openSaldoDetalle(){
   const r = calcularSaldoDisponible();
@@ -1322,7 +1463,7 @@ const MODO_MORA_HELP = {
 function openCreditoForm(){
   if(!DB.socios.length){ toast('Registre primero un socio o cliente','err'); return; }
   showModal('Nueva solicitud de credito', 'Segun el Art. 12 del reglamento de creditos, el socio debe estar al dia en sus obligaciones.', `
-    <form id="credForm">
+    <form id="credForm" oninput="credPreview(this)" onchange="credPreview(this)">
       <div class="field"><label>Solicitante *</label><select name="solicitanteId" required onchange="actualizaLimitesCredito(this)">${DB.socios.map(s=>`<option value="${s.id}" data-comunidad="${s.esComunidad}">${esc(s.nombres)} ${s.esComunidad?'(socio)':'(cliente)'}</option>`).join('')}</select></div>
       <div class="grid grid-2">
         <div class="field"><label>Fecha de solicitud *</label><input type="date" name="fechaSolicitud" required value="${todayISO()}"></div>
@@ -1339,6 +1480,7 @@ function openCreditoForm(){
           </select>
         </div>
       </div>
+      ${modalidadCamposHTML()}
       <div class="helptext" id="credHelp">Seleccione un solicitante para ver montos y tasa aplicables.</div>
     </form>
   `, ()=>{
@@ -1350,12 +1492,14 @@ function openCreditoForm(){
     const nuevo = {
       id: uid('cr'), numero: siguienteNumeroCredito(), solicitanteId:d.solicitanteId, monto, destino:d.destino,
       plazoMeses:Number(d.plazoMeses), tasaInteres:Number(d.tasaInteres), garante:d.garante, conyuge:d.conyuge,
-      modoMora: d.modoMora||'porCuota', fechaSolicitud:d.fechaSolicitud, estado:'solicitado', tabla:[], pagosRegistrados:[]
+      modoMora: d.modoMora||'porCuota', fechaSolicitud:d.fechaSolicitud, estado:'solicitado', tabla:[], pagosRegistrados:[],
+      modalidad: d.modalidad||'frances', mesesGracia: (d.modalidad==='gracia' ? (Number(d.mesesGracia)||0) : 0), tratoGracia: d.tratoGracia||'capitaliza'
     };
     DB.creditos.push(nuevo); saveDB(); toast('Solicitud registrada - pendiente de aprobacion');
     renderCreditosTabla(); return true;
   });
   setTimeout(()=>actualizaLimitesCredito(document.querySelector('#credForm select[name=solicitanteId]')),30);
+  setTimeout(()=>credPreview(document.getElementById('credForm')),40);
 }
 function actualizaLimitesCredito(sel){
   if(!sel) return;
@@ -1371,7 +1515,7 @@ function actualizaLimitesCredito(sel){
 function openCreditoHistoricoForm(){
   if(!DB.socios.length){ toast('Registre primero un socio o cliente','err'); return; }
   showModal('Registrar credito anterior (historico)', 'Para creditos entregados en anios anteriores. Indique cuantas cuotas ya se pagaron; el resto se calculara como pendiente y la mora se calculara automaticamente segun la fecha de hoy.', `
-    <form id="credHistForm">
+    <form id="credHistForm" oninput="credPreview(this)" onchange="credPreview(this)">
       <div class="field"><label>Solicitante *</label><select name="solicitanteId" required onchange="actualizaLimitesCredHist(this)">${DB.socios.map(s=>`<option value="${s.id}" data-comunidad="${s.esComunidad}">${esc(s.nombres)} ${s.esComunidad?'(socio)':'(cliente)'}</option>`).join('')}</select></div>
       <div class="grid grid-2">
         <div class="field"><label>Fecha de desembolso original *</label><input type="date" name="fechaDesembolso" required></div>
@@ -1386,6 +1530,7 @@ function openCreditoHistoricoForm(){
           </select>
         </div>
       </div>
+      ${modalidadCamposHTML()}
       <div class="helptext">Este credito quedara marcado como <strong>desembolsado</strong> de inmediato, con su tabla de amortizacion generada desde la fecha original. Si hoy ya paso alguna fecha de cuota sin pagar, el sistema mostrara la mora automaticamente.</div>
     </form>
   `, ()=>{
@@ -1394,14 +1539,15 @@ function openCreditoHistoricoForm(){
     const nuevo = {
       id: uid('cr'), numero: siguienteNumeroCredito(), solicitanteId:d.solicitanteId, monto:Number(d.monto),
       destino:'productivo', plazoMeses:Number(d.plazoMeses), tasaInteres:Number(d.tasaInteres), garante:'', conyuge:'',
+      modalidad: d.modalidad||'frances', mesesGracia: (d.modalidad==='gracia' ? (Number(d.mesesGracia)||0) : 0), tratoGracia: d.tratoGracia||'capitaliza',
       modoMora: d.modoMora||'porCuota', fechaSolicitud:d.fechaDesembolso, fechaAprobacion:d.fechaDesembolso,
       fechaDesembolso:d.fechaDesembolso, estado:'desembolsado', pagosRegistrados:[], historico:true
     };
-    nuevo.tabla = calcularAmortizacion(nuevo.monto, nuevo.tasaInteres, nuevo.plazoMeses, nuevo.fechaDesembolso);
+    nuevo.tabla = generarTablaCredito(nuevo, nuevo.fechaDesembolso);
     const nPagadas = Math.min(Number(d.cuotasPagadas)||0, nuevo.tabla.length);
     for(let i=0;i<nPagadas;i++){ nuevo.tabla[i].pagado = true; nuevo.tabla[i].fechaPago = nuevo.tabla[i].fechaVenc; }
-    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * nuevo.plazoMeses);
-    registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito histórico #${nuevo.numero}`);
+    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * mesesTotalesCredito(nuevo));
+    registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito histórico #${nuevo.numero}`, nuevo.solicitanteId);
     nuevo.aporteDesgravamen = aporteDesgravamen;
     DB.creditos.push(nuevo); saveDB();
     toast('Credito historico registrado'); renderCreditosTabla(); return true;
@@ -1430,6 +1576,7 @@ function openCreditoDetalle(id){
       <div class="stat-card ${totalMoraCredito(c)>0?'warn':''}"><div class="lbl">Mora pendiente de cobro</div><div class="val" style="font-size:19px">${fmt(totalMoraCredito(c))}</div></div>
     </div>
     <p><strong>Plazo:</strong> ${c.plazoMeses} meses &nbsp; <strong>Tasa:</strong> ${c.tasaInteres}% anual &nbsp; <strong>Destino:</strong> ${c.destino==='productivo'?'Productivo':'Consumo'}</p>
+    <p><strong>Forma de pago:</strong> ${esc(textoModalidad(c))}</p>
     <p><strong>Garante:</strong> ${esc(c.garante||'No aplica')} &nbsp; <strong>Conyuge:</strong> ${esc(c.conyuge||'-')}</p>
     <p><strong>Estado:</strong> ${estadoBadge(c.estado, sem)} ${c.estado==='desembolsado'?semaforoDot(sem):''}</p>
   `;
@@ -1481,14 +1628,45 @@ function openCreditoDetalle(id){
   } else if(c.estado==='aprobado'){
     acciones += `<button class="btn btn-gold btn-sm" onclick="desembolsarCredito('${c.id}')">Registrar desembolso</button>`;
   }
+  if(c.estado==='solicitado' || c.estado==='aprobado') acciones += `<button class="btn btn-ghost btn-sm" onclick="closeModal();openEditarCondiciones('${c.id}')">✏️ Editar condiciones</button>`;
   acciones += `<button class="btn btn-danger btn-sm" onclick="eliminarCredito('${c.id}')">🗑️ Eliminar</button>`;
   acciones += '</div></div>';
   showModal(`Credito #${c.numero} - ${s?s.nombres:'-'}`, `Solicitado el ${fmtDate(c.fechaSolicitud)}`, body+acciones, null, true);
 }
+function openEditarCondiciones(credId){
+  const c = DB.creditos.find(x=>x.id===credId); if(!c) return;
+  if(c.estado!=='solicitado' && c.estado!=='aprobado'){ toast('Solo se pueden editar las condiciones antes del desembolso','err'); return; }
+  const so = socioById(c.solicitanteId); const max = montoMaxParaSolicitante(so ? so.esComunidad : true);
+  showModal(`Editar condiciones — crédito #${c.numero}`, 'Cambie lo que el cliente solicita; el cálculo se actualiza solo.', `
+    <form id="credEditForm" oninput="credPreview(this)" onchange="credPreview(this)">
+      <div class="grid grid-2">
+        <div class="field"><label>Monto (US$) *</label><input type="number" step="1" min="${DB.config.montoMin}" max="${max}" name="monto" required value="${c.monto}"></div>
+        <div class="field"><label>Plazo (meses) *</label><input type="number" min="1" max="60" name="plazoMeses" required value="${c.plazoMeses}"></div>
+        <div class="field"><label>Tasa de interés anual (%)</label><input type="number" step="0.1" name="tasaInteres" value="${c.tasaInteres}"></div>
+        <div class="field"><label>Destino</label><select name="destino"><option value="productivo" ${c.destino==='productivo'?'selected':''}>Actividad productiva</option><option value="consumo" ${c.destino!=='productivo'?'selected':''}>Consumo</option></select></div>
+        <div class="field"><label>Garante</label><input name="garante" value="${esc(c.garante||'')}"></div>
+        <div class="field"><label>Cónyuge</label><input name="conyuge" value="${esc(c.conyuge||'')}"></div>
+        <div class="field"><label>Forma de cálculo de mora</label><select name="modoMora"><option value="porCuota" ${c.modoMora!=='alFinalPlazo'?'selected':''}>Por cada cuota mensual vencida</option><option value="alFinalPlazo" ${c.modoMora==='alFinalPlazo'?'selected':''}>Solo al vencer todo el plazo</option></select></div>
+      </div>
+      ${modalidadCamposHTML(c)}
+    </form>
+  `, ()=>{
+    const f = document.getElementById('credEditForm'); const d = Object.fromEntries(new FormData(f).entries());
+    const monto = Number(d.monto);
+    if(monto < DB.config.montoMin || monto > max){ toast(`El monto debe estar entre ${fmt(DB.config.montoMin)} y ${fmt(max)}`,'err'); return false; }
+    c.monto = monto; c.plazoMeses = Number(d.plazoMeses); c.tasaInteres = Number(d.tasaInteres); c.destino = d.destino;
+    c.garante = d.garante; c.conyuge = d.conyuge; c.modoMora = d.modoMora||'porCuota';
+    c.modalidad = d.modalidad||'frances'; c.mesesGracia = c.modalidad==='gracia' ? (Number(d.mesesGracia)||0) : 0; c.tratoGracia = d.tratoGracia||'capitaliza';
+    saveDB(); toast('Condiciones actualizadas'); renderCreditosTabla();
+    setTimeout(()=>openCreditoDetalle(credId),50);
+    return true;
+  });
+  setTimeout(()=>{ const f = document.getElementById('credEditForm'); if(f) modalidadCambio(f); },40);
+}
 function eliminarCredito(id){
   const c = DB.creditos.find(x=>x.id===id); if(!c) return;
   if(!confirm(`¿Eliminar definitivamente el crédito #${c.numero}? Esta acción no se puede deshacer.`)) return;
-  if(c.aporteDesgravamen) registrarMovimientoFondo('desgravamen','egreso', c.aporteDesgravamen, `Reversión por eliminación del crédito #${c.numero}`);
+  if(c.aporteDesgravamen) registrarMovimientoFondo('desgravamen','egreso', c.aporteDesgravamen, `Reversión por eliminación del crédito #${c.numero}`, c.solicitanteId);
   DB.creditos = DB.creditos.filter(x=>x.id!==id);
   saveDB(); toast('Crédito eliminado'); closeModal(); renderCreditosTabla();
 }
@@ -1509,10 +1687,10 @@ function desembolsarCredito(id){
   `, ()=>{
     const f = document.getElementById('desembolsoForm'); const d = Object.fromEntries(new FormData(f).entries());
     c.fechaDesembolso = d.fechaDesembolso;
-    c.tabla = calcularAmortizacion(c.monto, c.tasaInteres, c.plazoMeses, c.fechaDesembolso);
+    c.tabla = generarTablaCredito(c, c.fechaDesembolso);
     c.estado = 'desembolsado';
-    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * c.plazoMeses);
-    registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito #${c.numero}`);
+    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * mesesTotalesCredito(c));
+    registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito #${c.numero}`, c.solicitanteId);
     c.aporteDesgravamen = aporteDesgravamen;
     saveDB(); toast('Credito desembolsado - tabla de amortizacion generada');
     setTimeout(()=>openCreditoDetalle(id),50);
@@ -1568,9 +1746,9 @@ function abrirNovacion(credId){
       modoMora: c.modoMora||'porCuota', fechaSolicitud:d.fechaDesembolso, fechaAprobacion:d.fechaDesembolso,
       fechaDesembolso:d.fechaDesembolso, estado:'desembolsado', pagosRegistrados:[], novacionDe: c.id
     };
-    nuevo.tabla = calcularAmortizacion(nuevo.monto, nuevo.tasaInteres, nuevo.plazoMeses, nuevo.fechaDesembolso);
-    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * nuevo.plazoMeses);
-    registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito #${nuevo.numero} (Novación del #${c.numero})`);
+    nuevo.tabla = generarTablaCredito(nuevo, nuevo.fechaDesembolso);
+    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * mesesTotalesCredito(nuevo));
+    registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito #${nuevo.numero} (Novación del #${c.numero})`, nuevo.solicitanteId);
     nuevo.aporteDesgravamen = aporteDesgravamen;
     DB.creditos.push(nuevo);
     saveDB(); toast('Crédito Novación generado — el crédito anterior queda cancelado'); render();
@@ -1596,7 +1774,7 @@ function renderMultas(main){
   main.innerHTML = `
     <div class="topbar">
       <div><h2>Multas y Asambleas</h2><p class="desc">Registro de sanciones según el Art. 8 del Reglamento: atrasos, faltas injustificadas y desorden en asambleas.</p></div>
-      <button class="btn btn-primary" onclick="openMultaForm()">+ Registrar multa</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-primary" onclick="openAsambleaForm()">📋 Registrar asistencia de asamblea</button><button class="btn btn-ghost" onclick="openMultaForm()">+ Registrar una multa suelta</button></div>
     </div>
     <div class="grid grid-4" style="margin-bottom:18px">
       <div class="stat-card ${totalMultasPendientes()>0?'warn':''}"><div class="lbl">Multas pendientes</div><div class="val">${fmt(totalMultasPendientes())}</div><div class="sub">${DB.multas.filter(m=>!m.pagada).length} sin cancelar</div></div>
@@ -1605,6 +1783,7 @@ function renderMultas(main){
       <div class="stat-card ${sociosEnRiesgoSeparacion().length>0?'warn':''}"><div class="lbl">Socios en riesgo (Art. 8d)</div><div class="val">${sociosEnRiesgoSeparacion().length}</div><div class="sub">3+ faltas injustificadas/año</div></div>
     </div>
     ${sociosEnRiesgoSeparacion().length ? `<div class="helptext" style="background:#FBEBD9">⚠️ Estos socios acumulan 3 o más faltas injustificadas en ${anioActual} y podrían ser separados según el Art. 8d: <strong>${sociosEnRiesgoSeparacion().map(s=>esc(s.nombres)).join(', ')}</strong></div>` : ''}
+    ${renderAsambleasLista()}
     <div class="searchbar">
       <select id="multaFiltroEstado" onchange="renderMultasTabla()">
         <option value="todas">Todas</option>
@@ -1619,6 +1798,114 @@ function renderMultas(main){
     <div id="multasTablaWrap"></div>
   `;
   renderMultasTabla();
+}
+/* ---------- Registro de asistencia a asambleas (lista completa de socios) ---------- */
+const ASAMBLEA_TIPOS = { ordinaria:'Asamblea general ordinaria', extraordinaria:'Asamblea general extraordinaria' };
+function renderAsambleasLista(){
+  const lista = (DB.asambleas||[]).slice().sort((a,b)=>b.fecha.localeCompare(a.fecha));
+  const cnt = (a,e)=>(a.registros||[]).filter(r=>r.estado===e).length;
+  const tabla = lista.length ? `<div class="table-wrap" style="margin-bottom:18px"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Tema</th><th>Asistieron</th><th>Atrasos</th><th>Faltas</th><th>Justificadas</th><th>Desorden</th><th></th></tr></thead><tbody>
+    ${lista.map(a=>`<tr><td>${fmtDate(a.fecha)}</td><td>${esc(ASAMBLEA_TIPOS[a.tipo]||'Asamblea')}</td><td style="font-size:12.5px">${esc(a.tema||'—')}</td>
+      <td>${cnt(a,'presente')+cnt(a,'atraso')} de ${(a.registros||[]).length}</td><td>${cnt(a,'atraso')}</td><td>${cnt(a,'falta')}</td><td>${cnt(a,'justificada')}</td><td>${(a.registros||[]).filter(r=>r.desorden).length}</td>
+      <td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="openAsambleaForm('${a.id}')">✏️ Editar</button> <button class="btn btn-sm btn-danger" onclick="eliminarAsamblea('${a.id}')">🗑️</button></td></tr>`).join('')}
+    </tbody></table></div>` : `<p class="empty" style="padding:18px">Todavía no hay asambleas registradas. Use "Registrar asistencia de asamblea": se abre la lista completa de socios para marcar quién faltó, quién llegó tarde, etc.</p>`;
+  return `<h3 style="margin:6px 0 10px">Asambleas registradas</h3>${tabla}<h3 style="margin:6px 0 10px">Multas registradas</h3>`;
+}
+function openAsambleaForm(id){
+  const a = id ? (DB.asambleas||[]).find(x=>x.id===id) : null;
+  const reg = {}; ((a && a.registros) || []).forEach(r=>{ reg[r.socioId] = r; });
+  const lista = DB.socios.filter(so=>so.estado==='activo' || reg[so.id]).sort((x,y)=>x.nombres.localeCompare(y.nombres,'es'));
+  if(!lista.length){ toast('Registre primero a los socios','err'); return; }
+  const th = t=>`<th style="position:sticky;top:0;background:var(--crema-2);text-align:center;font-size:10.5px">${t}</th>`;
+  const rad = (so,v,r)=>`<td style="text-align:center"><input type="radio" style="width:auto" name="est_${so.id}" value="${v}" ${r.estado===v?'checked':''}></td>`;
+  const filas = lista.map(so=>{
+    const r = reg[so.id] || {estado:'presente', desorden:false};
+    return `<tr data-nombre="${esc(so.nombres.toLowerCase())}"><td>${esc(so.nombres)}</td>${rad(so,'presente',r)}${rad(so,'atraso',r)}${rad(so,'falta',r)}${rad(so,'justificada',r)}<td style="text-align:center"><input type="checkbox" style="width:auto" name="des_${so.id}" ${r.desorden?'checked':''}></td></tr>`;
+  }).join('');
+  showModal(a?'Editar asistencia de asamblea':'Registrar asistencia de asamblea', 'Marque solo lo que ocurrió: quien no tenga marca queda como presente. Las multas se calculan solas con los valores del reglamento (Configuración).', `
+    <form id="asambleaForm" oninput="asambleaResumen(this)">
+      <div class="grid grid-3">
+        <div class="field"><label>Fecha de la asamblea *</label><input type="date" name="fecha" required value="${a?a.fecha:todayISO()}"></div>
+        <div class="field"><label>Tipo</label><select name="tipo">${Object.entries(ASAMBLEA_TIPOS).map(([k,v])=>`<option value="${k}" ${a&&a.tipo===k?'selected':''}>${v}</option>`).join('')}</select></div>
+        <div class="field"><label>Tema / referencia</label><input name="tema" value="${a?esc(a.tema||''):''}" placeholder="Ej: informe semestral"></div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+        <input type="search" placeholder="Buscar socio..." style="max-width:200px" oninput="asambleaFiltrar(this.value)">
+        <button type="button" class="btn btn-ghost btn-sm" onclick="asambleaMarcarTodos()">Marcar a todos presentes</button>
+        <span id="asambleaResumen" style="font-size:12.5px;color:var(--tinta-suave)"></span>
+      </div>
+      <div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th style="position:sticky;top:0;background:var(--crema-2)">Socio/a</th>${th('Presente')}${th('Atraso<br>'+fmt(DB.config.multaAtraso))}${th('Falta injustificada<br>'+fmt(DB.config.multaInasistencia))}${th('Falta justificada<br>sin multa')}${th('Desorden<br>'+fmt(DB.config.multaDesorden))}</tr></thead><tbody>${filas}</tbody></table></div>
+    </form>
+  `, ()=>{
+    const f = document.getElementById('asambleaForm'); const fd = new FormData(f); const d = Object.fromEntries(fd.entries());
+    if(!d.fecha){ toast('Indique la fecha de la asamblea','err'); return false; }
+    const registros = lista.map(so=>({socioId:so.id, estado:d['est_'+so.id]||'presente', desorden: fd.has('des_'+so.id)}));
+    guardarAsamblea(a, {fecha:d.fecha, tipo:d.tipo, tema:d.tema||''}, registros);
+    return true;
+  });
+  document.getElementById('modalInner').style.maxWidth = '900px';
+  setTimeout(()=>asambleaResumen(document.getElementById('asambleaForm')),30);
+}
+function asambleaResumen(form){
+  const el = document.getElementById('asambleaResumen'); if(!form || !el) return;
+  const fd = new FormData(form); const c = {presente:0, atraso:0, falta:0, justificada:0, desorden:0};
+  for(const [k,v] of fd.entries()){ if(k.startsWith('est_') && c[v]!==undefined) c[v]++; if(k.startsWith('des_')) c.desorden++; }
+  const mult = round2(c.atraso*Number(DB.config.multaAtraso) + c.falta*Number(DB.config.multaInasistencia) + c.desorden*Number(DB.config.multaDesorden));
+  el.innerHTML = `Presentes ${c.presente} · Atrasos ${c.atraso} · Faltas ${c.falta} · Justificadas ${c.justificada} · Desorden ${c.desorden} — <strong>Multas: ${fmt(mult)}</strong>`;
+}
+function asambleaFiltrar(q){
+  q = String(q||'').toLowerCase();
+  document.querySelectorAll('#asambleaForm tbody tr').forEach(tr=>{ tr.style.display = (tr.dataset.nombre||'').includes(q) ? '' : 'none'; });
+}
+function asambleaMarcarTodos(){
+  const f = document.getElementById('asambleaForm'); if(!f) return;
+  f.querySelectorAll('input[type=radio][value=presente]').forEach(r=>{ r.checked = true; });
+  f.querySelectorAll('input[type=checkbox]').forEach(c=>{ c.checked = false; });
+  asambleaResumen(f);
+}
+function guardarAsamblea(a, datos, registros){
+  if(!a){ a = {id:uid('as')}; DB.asambleas.push(a); }
+  // Las multas ya pagadas se conservan; las pendientes de esta asamblea se vuelven a calcular.
+  const pagadas = DB.multas.filter(m=>m.asambleaId===a.id && m.pagada);
+  DB.multas = DB.multas.filter(m=>m.asambleaId!==a.id || m.pagada);
+  pagadas.forEach(m=>{ m.fecha = datos.fecha; });
+  Object.assign(a, datos, {registros});
+  let nuevas = 0;
+  const motivo = `${ASAMBLEA_TIPOS[datos.tipo]||'Asamblea'} del ${fmtDate(datos.fecha)}${datos.tema?' — '+datos.tema:''}`;
+  const crear = (socioId, tipo, justificada)=>{
+    if(pagadas.some(m=>m.socioId===socioId && m.tipo===tipo)) return;
+    DB.multas.push({id:uid('mu'), socioId, fecha:datos.fecha, tipo, monto: justificada ? 0 : Number(montoSugeridoMulta(tipo)), motivo, justificada:!!justificada, pagada:false, asambleaId:a.id});
+    nuevas++;
+  };
+  registros.forEach(r=>{
+    if(r.estado==='atraso') crear(r.socioId, 'atraso', false);
+    if(r.estado==='falta') crear(r.socioId, 'inasistencia', false);
+    if(r.estado==='justificada') crear(r.socioId, 'inasistencia', true);
+    if(r.desorden) crear(r.socioId, 'desorden', false);
+  });
+  saveDB();
+  toast(`Asamblea guardada: ${nuevas} registro(s) de multa o falta${pagadas.length?` (se conservaron ${pagadas.length} multa(s) ya pagada(s))`:''}`);
+  if(currentTab==='multas') renderMultas(document.getElementById('mainContent'));
+}
+function eliminarAsamblea(id){
+  const a = (DB.asambleas||[]).find(x=>x.id===id); if(!a) return;
+  const mult = DB.multas.filter(m=>m.asambleaId===id);
+  if(!confirm(`¿Eliminar la asamblea del ${fmtDate(a.fecha)}? Se borrarán sus ${mult.filter(m=>!m.pagada).length} multa(s) pendiente(s); las ya pagadas se conservan.`)) return;
+  DB.multas = DB.multas.filter(m=>m.asambleaId!==id || m.pagada);
+  DB.multas.forEach(m=>{ if(m.asambleaId===id) m.asambleaId = null; });
+  DB.asambleas = DB.asambleas.filter(x=>x.id!==id);
+  saveDB(); toast('Asamblea eliminada'); renderMultas(document.getElementById('mainContent'));
+}
+function editarFechaMulta(id){
+  const m = DB.multas.find(x=>x.id===id); if(!m) return;
+  const so = socioById(m.socioId);
+  showModal('Editar fecha del evento', `${so?so.nombres:''} — ${TIPO_MULTA_INFO[m.tipo]?TIPO_MULTA_INFO[m.tipo].label:m.tipo}`, `
+    <form id="fechaMultaForm"><div class="field"><label>Fecha del evento *</label><input type="date" name="fecha" required value="${m.fecha}"></div></form>
+  `, ()=>{
+    const d = Object.fromEntries(new FormData(document.getElementById('fechaMultaForm')).entries());
+    if(!d.fecha){ toast('Indique la fecha','err'); return false; }
+    m.fecha = d.fecha; saveDB(); toast('Fecha actualizada'); renderMultas(document.getElementById('mainContent')); return true;
+  });
 }
 function sociosEnRiesgoSeparacion(){
   const anio = new Date().getFullYear();
@@ -1641,7 +1928,7 @@ function renderMultasTabla(){
     return `<tr><td>${fmtDate(m.fecha)}</td><td>${esc(s?s.nombres:'—')}</td><td>${info.label}${m.justificada?' <span class="badge neutral">Justificada</span>':''}</td>
     <td>${esc(m.motivo||'—')}</td><td>${fmt(m.monto)}</td>
     <td>${m.pagada?'<span class="badge ok">Pagada</span>':'<span class="badge bad">Pendiente</span>'}</td>
-    <td>${m.pagada?'—':`<button class="btn btn-sm btn-primary" onclick="pagarMulta('${m.id}')">Registrar pago</button>`}</td></tr>`;
+    <td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="editarFechaMulta('${m.id}')">📅 Fecha</button> ${m.pagada?'':`<button class="btn btn-sm btn-primary" onclick="pagarMulta('${m.id}')">Registrar pago</button>`}</td></tr>`;
   }).join('')}
   </tbody></table></div>`;
 }
@@ -1690,7 +1977,7 @@ function pagarMulta(id){
   const s = socioById(m.socioId);
   if(!confirm(`Registrar el pago de ${fmt(m.monto)}?`)) return;
   m.pagada = true; m.fechaPago = todayISO();
-  registrarMovimientoFondo('social','ingreso', m.monto, `Multa pagada — ${esc(s?s.nombres:'socio')} (${TIPO_MULTA_INFO[m.tipo]?TIPO_MULTA_INFO[m.tipo].label:m.tipo})`);
+  registrarMovimientoFondo('social','ingreso', m.monto, `Multa pagada — ${esc(s?s.nombres:'socio')} (${TIPO_MULTA_INFO[m.tipo]?TIPO_MULTA_INFO[m.tipo].label:m.tipo})`, m.socioId);
   saveDB(); toast('Pago registrado — se sumó al fondo social'); renderMultasTabla();
 }
 
@@ -1698,7 +1985,7 @@ function pagarMulta(id){
 function renderFondos(main){
   main.innerHTML = `
     <div class="topbar"><div><h2>Fondos</h2><p class="desc">Ingresos, egresos y saldo del Fondo Social, Fondo de Desgravamen y Fondo de Gestión de Riesgos (Art. 14 y 15 del Reglamento).</p></div></div>
-    <div class="grid grid-3" style="align-items:start">
+    <div class="grid" style="align-items:start">
       ${renderTarjetaFondo('social','Fondo Social')}
       ${renderTarjetaFondo('desgravamen','Fondo de Desgravamen')}
       ${renderTarjetaFondo('riesgos','Fondo de Gestión de Riesgos')}
@@ -1709,6 +1996,13 @@ function renderFondos(main){
       ${renderRankingInteres()}
     </div>
   `;
+}
+function fondoMovSocio(m){
+  let so = m.socioId ? socioById(m.socioId) : null;
+  if(!so){ const mm = /#(\d+)/.exec(m.concepto||''); if(mm){ const cr = DB.creditos.find(x=>String(x.numero)===mm[1]); if(cr) so = socioById(cr.solicitanteId); } }
+  if(so) return so.nombres;
+  const mu = /Multa pagada — (.+?) \(/.exec(m.concepto||''); if(mu) return mu[1].replace(/&amp;/g,'&');
+  return '—';
 }
 function renderTarjetaFondo(key, label){
   const movs = (DB.fondosMovimientos||[]).filter(m=>m.fondo===key).sort((a,b)=>b.fecha.localeCompare(a.fecha));
@@ -1722,10 +2016,19 @@ function renderTarjetaFondo(key, label){
       <div class="stat-card" style="padding:8px"><div class="lbl" style="font-size:10px">Saldo</div><div class="val" style="font-size:14px">${fmt(DB.fondos[key]||0)}</div></div>
     </div>
     <button class="btn btn-danger btn-sm" style="margin-bottom:10px" onclick="registrarEgresoFondo('${key}')">− Registrar egreso</button>
-    <div class="table-wrap" style="max-height:230px;overflow-y:auto"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th>Monto</th></tr></thead><tbody>
-      ${movs.slice(0,40).map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${m.tipo==='ingreso'?'Ingreso':'Egreso'}</td><td style="font-size:11.5px">${esc(m.concepto||'')}</td><td>${m.tipo==='egreso'?'-':''}${fmt(m.monto)}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
+    ${renderResumenFondoPorSocio(movs)}
+    <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Socio</th><th>Concepto</th><th>Monto</th></tr></thead><tbody>
+      ${movs.slice(0,150).map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${m.tipo==='ingreso'?'Ingreso':'Egreso'}</td><td><strong>${esc(m.tipo==='ingreso'?fondoMovSocio(m):(fondoMovSocio(m)!=='—'?fondoMovSocio(m):''))}</strong></td><td style="font-size:11.5px">${esc(m.concepto||'')}</td><td>${m.tipo==='egreso'?'-':''}${fmt(m.monto)}</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
     </tbody></table></div>
   </div>`;
+}
+function renderResumenFondoPorSocio(movs){
+  const mapa = {};
+  movs.filter(m=>m.tipo==='ingreso').forEach(m=>{ const n = fondoMovSocio(m); if(n==='—') return; mapa[n] = round2((mapa[n]||0) + m.monto); });
+  const lista = Object.entries(mapa).sort((a,b)=>b[1]-a[1]);
+  if(!lista.length) return '';
+  return `<details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--verde-800)">Ver ingresos agrupados por socio (${lista.length})</summary>
+    <div class="table-wrap" style="margin-top:8px;max-height:200px;overflow-y:auto"><table><thead><tr><th>Socio</th><th>Total que ingresó a este fondo</th></tr></thead><tbody>${lista.map(([n,v])=>`<tr><td>${esc(n)}</td><td>${fmt(v)}</td></tr>`).join('')}</tbody></table></div></details>`;
 }
 function renderRankingInteres(){
   const lista = rankingInteresPorSocio().slice(0,10);
@@ -1827,6 +2130,9 @@ function calcularBalanceAnual(anio){
   const cuentasActivas = DB.ahorros.filter(a=>a.estado!=='cerrado').length;
   const ahorristas = new Set(DB.ahorros.filter(a=>a.estado!=='cerrado').map(a=>a.socioId)).size;
 
+  const asambleasAnio = (DB.asambleas||[]).filter(a=>enAnio(a.fecha, A));
+  const asistenciaProm = asambleasAnio.length ? Math.round(asambleasAnio.reduce((acc,a)=>{ const r = a.registros||[]; return acc + (r.length ? r.filter(x=>x.estado==='presente'||x.estado==='atraso').length/r.length : 0); },0)/asambleasAnio.length*100) : null;
+
   // ----- Fondos -----
   const fm = (DB.fondosMovimientos||[]).filter(m=>enAnio(m.fecha, A));
   const esReversion = m=>/^Reversi/i.test(m.concepto||'');
@@ -1901,7 +2207,7 @@ function calcularBalanceAnual(anio){
     semaforo, cartera, morosidad, topMora, moraCobradaAnio, moraCondonadaAnio, moraMes, moraPendiente,
     multasCobradasAnio, multasMes, multasPorTipo, justificadas, multasPendientes,
     depositosAnio, retirosAnio, interesAhorroAnio, depositosMes, retirosMes, ahorros, cuentasActivas, ahorristas,
-    fondos, apoyosSociales, aportesSociosMes, aportesSociosAnio, aportesComMes, aportesComAnio, comPorTipo, capitalSocial, capitalComunitario,
+    asambleasAnio, asistenciaProm, fondos, apoyosSociales, aportesSociosMes, aportesSociosAnio, aportesComMes, aportesComAnio, comPorTipo, capitalSocial, capitalComunitario,
     activos:activos.length, separados, nuevos, nuevosMes, completaron, conCreditoVigente, beneficiadosAnio, deComunidad, externos, enRiesgo, promedioAporte,
     ingresos, totalIngresos, egresos, totalEgresos, excedente, ingresosMes, egresosMes, saldo, recursos, indicadores };
 }
@@ -2105,6 +2411,7 @@ function renderBalance(main){
         ${m.multasPorTipo.map(x=>`<tr><td>${esc(x.label)}</td><td>${x.n}</td><td>${fmt(x.monto)}</td></tr>`).join('')}
         <tr><td>Faltas justificadas (sin multa)</td><td>${m.justificadas}</td><td>—</td></tr>
       </tbody></table></div>
+      <p class="hint">Asambleas registradas en ${m.anio}: ${m.asambleasAnio.length}${m.asistenciaProm!==null?` · asistencia promedio ${m.asistenciaProm}%`:''}</p>
       <p class="hint">Multas cobradas en ${m.anio}: ${fmt(m.multasCobradasAnio)} · Pendientes de cobro: ${fmt(m.multasPendientes)}</p></div>
     </div>
     <div class="card" style="margin-top:16px"><h4 style="margin:0 0 8px">💚 Apoyo a la comunidad con el Fondo Social en ${m.anio}</h4>
@@ -2355,6 +2662,113 @@ function waRestablecerPlantillas(){
   saveDB(); closeModal(); toast('Textos originales restablecidos'); waEditarPlantillas();
 }
 
+/* ================= REGLAMENTO Y ACTAS: archivos guardados en este dispositivo (IndexedDB) ================= */
+const ARCHIVO_CATS = [
+  {id:'reglamento', titulo:'📘 Reglamento', desc:'El reglamento aprobado ya viene incluido en la app. Si la Asamblea lo reforma, suba aquí la nueva versión.'},
+  {id:'resolucion', titulo:'📑 Resoluciones administrativas', desc:'Resoluciones de la Junta Directiva y de la administración de la caja.'},
+  {id:'acta_asamblea', titulo:'🏛️ Actas de Asamblea General', desc:'Actas de las asambleas ordinarias y extraordinarias.'},
+  {id:'acta_directiva', titulo:'📝 Actas de la Directiva', desc:'Actas de las reuniones de la Junta Directiva.'},
+];
+function docsDB(){
+  return new Promise((res,rej)=>{
+    if(!window.indexedDB){ rej(new Error('Este navegador no permite guardar archivos.')); return; }
+    const rq = indexedDB.open('cajaOSF_docs', 1);
+    rq.onupgradeneeded = ()=>{ rq.result.createObjectStore('meta',{keyPath:'id'}); rq.result.createObjectStore('blob',{keyPath:'id'}); };
+    rq.onsuccess = ()=>res(rq.result);
+    rq.onerror = ()=>rej(rq.error);
+  });
+}
+function docsListar(){
+  return docsDB().then(db=>new Promise((res,rej)=>{ const rq = db.transaction('meta','readonly').objectStore('meta').getAll(); rq.onsuccess=()=>res(rq.result||[]); rq.onerror=()=>rej(rq.error); }));
+}
+function docsGuardar(meta, blob){
+  return docsDB().then(db=>new Promise((res,rej)=>{
+    const tx = db.transaction(['meta','blob'],'readwrite');
+    tx.objectStore('meta').put(meta); tx.objectStore('blob').put({id:meta.id, blob});
+    tx.oncomplete=()=>res(); tx.onerror=()=>rej(tx.error); tx.onabort=()=>rej(tx.error);
+  }));
+}
+function docsObtenerBlob(id){
+  return docsDB().then(db=>new Promise((res,rej)=>{ const rq = db.transaction('blob','readonly').objectStore('blob').get(id); rq.onsuccess=()=>res(rq.result?rq.result.blob:null); rq.onerror=()=>rej(rq.error); }));
+}
+function docsEliminar(id){
+  return docsDB().then(db=>new Promise((res,rej)=>{
+    const tx = db.transaction(['meta','blob'],'readwrite');
+    tx.objectStore('meta').delete(id); tx.objectStore('blob').delete(id);
+    tx.oncomplete=()=>res(); tx.onerror=()=>rej(tx.error); tx.onabort=()=>rej(tx.error);
+  }));
+}
+function fmtTam(b){ return b>=1048576 ? (b/1048576).toFixed(1)+' MB' : Math.max(1,Math.round(b/1024))+' KB'; }
+function archivoSeccionHTML(cat, docs){
+  const lista = docs.filter(d=>d.cat===cat.id).sort((a,b)=>(b.fecha||'').localeCompare(a.fecha||''));
+  const incluido = cat.id==='reglamento' ? `<tr><td>—</td><td><strong>Reglamento aprobado el 1 de marzo de 2026</strong><br><span style="font-size:11.5px;color:var(--tinta-suave)">Incluido en la app (funciona sin internet)</span></td><td>PDF</td>
+      <td style="white-space:nowrap"><button class="btn btn-sm btn-primary" onclick="window.open('reglamento.pdf','_blank')">📖 Abrir</button> <a class="btn btn-sm btn-ghost" href="reglamento.pdf" download="Reglamento-Caja-Omaguas-San-Francisco.pdf" style="text-decoration:none">⬇ Descargar</a></td></tr>` : '';
+  return `<div class="card" style="margin-bottom:16px">
+    <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:flex-start">
+      <div><h3 style="margin:0">${cat.titulo}</h3><p style="margin:4px 0 10px;font-size:13px;color:var(--tinta-suave)">${cat.desc}</p></div>
+      <button class="btn btn-gold btn-sm" onclick="openSubirDocumento('${cat.id}')">+ Subir ${cat.id==='reglamento'?'nueva versión':'documento'}</button>
+    </div>
+    <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Documento</th><th>Archivo</th><th></th></tr></thead><tbody>
+      ${incluido}
+      ${lista.map(d=>`<tr><td>${fmtDate(d.fecha)}</td><td><strong>${esc(d.titulo)}</strong>${d.ref?`<br><span style="font-size:11.5px;color:var(--tinta-suave)">${esc(d.ref)}</span>`:''}${d.nota?`<br><span style="font-size:11.5px">${esc(d.nota)}</span>`:''}</td><td style="font-size:12px">${esc(d.nombreArchivo)}<br>${fmtTam(d.tam)}</td>
+        <td style="white-space:nowrap"><button class="btn btn-sm btn-primary" onclick="docsVer('${d.id}')">👁 Ver</button> <button class="btn btn-sm btn-ghost" onclick="docsDescargar('${d.id}')">⬇</button> <button class="btn btn-sm btn-danger" onclick="docsBorrar('${d.id}')">🗑️</button></td></tr>`).join('')}
+      ${(!lista.length && !incluido) ? '<tr><td colspan="4" style="color:var(--tinta-suave)">Todavía no hay documentos. Use el botón "Subir documento".</td></tr>' : ''}
+    </tbody></table></div>
+  </div>`;
+}
+async function renderArchivo(main){
+  main.innerHTML = `<div class="topbar"><div><h2>Reglamento y Actas</h2><p class="desc">Reglamento de la caja y archivo de resoluciones administrativas y actas de Asamblea General y de la Directiva.</p></div></div>
+    <div class="helptext">💾 Los documentos se guardan <strong>en este dispositivo</strong> y se pueden ver sin internet. No viajan con "Sincronizar" porque son archivos pesados: para tenerlos en otro dispositivo, súbalos allí también o envíelos por WhatsApp con el botón ⬇.</div>
+    <div id="archivoBody"><p class="empty">Cargando documentos…</p></div>`;
+  let docs = [];
+  try{ docs = await docsListar(); }catch(e){ document.getElementById('archivoBody').innerHTML = `<div class="helptext" style="background:#FBEBD9">No se pudo abrir el archivo de documentos en este navegador: ${esc(e.message||e)}</div>`; return; }
+  const body = document.getElementById('archivoBody'); if(!body) return;
+  body.innerHTML = ARCHIVO_CATS.map(c=>archivoSeccionHTML(c, docs)).join('');
+}
+function openSubirDocumento(catId){
+  const cat = ARCHIVO_CATS.find(c=>c.id===catId); if(!cat) return;
+  showModal(`Subir — ${cat.titulo.replace(/^[^\wÁÉÍÓÚáéíóú]+/,'')}`, 'Elija el archivo (PDF, foto o documento). Máximo 25 MB.', `
+    <form id="docForm">
+      <div class="field"><label>Título del documento *</label><input name="titulo" required placeholder="${catId==='acta_asamblea'?'Ej: Acta de Asamblea General Ordinaria N° 3':(catId==='acta_directiva'?'Ej: Acta de reunión de la Directiva N° 5':(catId==='resolucion'?'Ej: Resolución administrativa N° 2':'Ej: Reglamento reformado'))}"></div>
+      <div class="grid grid-2">
+        <div class="field"><label>Fecha del documento *</label><input type="date" name="fecha" required value="${todayISO()}"></div>
+        <div class="field"><label>Número / referencia</label><input name="ref" placeholder="Ej: 003-2026"></div>
+      </div>
+      <div class="field"><label>Archivo *</label><input type="file" name="archivo" accept=".pdf,.png,.jpg,.jpeg,.webp,.doc,.docx,.xls,.xlsx,.txt,image/*,application/pdf" required></div>
+      <div class="field"><label>Observaciones</label><textarea name="nota" style="min-height:60px"></textarea></div>
+    </form>
+  `, ()=>{
+    const f = document.getElementById('docForm'); const d = Object.fromEntries(new FormData(f).entries());
+    const inp = f.querySelector('input[type=file]'); const file = inp && inp.files && inp.files[0];
+    if(!d.titulo || !d.fecha){ toast('Complete el título y la fecha','err'); return false; }
+    if(!file){ toast('Elija un archivo','err'); return false; }
+    if(file.size > 25*1024*1024){ toast('El archivo supera los 25 MB','err'); return false; }
+    const meta = {id:uid('doc'), cat:catId, titulo:d.titulo.trim(), fecha:d.fecha, ref:(d.ref||'').trim(), nota:(d.nota||'').trim(), nombreArchivo:file.name, tipo:file.type||'application/octet-stream', tam:file.size, subido:new Date().toISOString()};
+    docsGuardar(meta, file).then(()=>{ toast('Documento guardado'); if(currentTab==='archivo') renderArchivo(document.getElementById('mainContent')); })
+      .catch(e=>toast('No se pudo guardar: '+(e&&e.message||e),'err'));
+    return true;
+  });
+}
+async function docsVer(id){
+  try{
+    const blob = await docsObtenerBlob(id); if(!blob){ toast('No se encontró el archivo','err'); return; }
+    const url = URL.createObjectURL(blob); window.open(url,'_blank'); setTimeout(()=>URL.revokeObjectURL(url), 120000);
+  }catch(e){ toast('No se pudo abrir el archivo','err'); }
+}
+async function docsDescargar(id){
+  try{
+    const lista = await docsListar(); const meta = lista.find(x=>x.id===id); const blob = await docsObtenerBlob(id);
+    if(!blob||!meta){ toast('No se encontró el archivo','err'); return; }
+    const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = meta.nombreArchivo||'documento';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url), 60000);
+  }catch(e){ toast('No se pudo descargar el archivo','err'); }
+}
+async function docsBorrar(id){
+  if(!confirm('¿Eliminar este documento de este dispositivo? No se puede deshacer.')) return;
+  try{ await docsEliminar(id); toast('Documento eliminado'); if(currentTab==='archivo') renderArchivo(document.getElementById('mainContent')); }
+  catch(e){ toast('No se pudo eliminar','err'); }
+}
+
 /* ================= DOCUMENTOS (índice) ================= */
 function renderDocumentos(main){
   main.innerHTML = `
@@ -2480,6 +2894,7 @@ function genSolicitudCredito(credId){
       <tr><th style="width:40%">Monto solicitado</th><td>${fmt(c.monto)}</td></tr>
       <tr><th>Plazo</th><td>${c.plazoMeses} meses</td></tr>
       <tr><th>Tasa de interes (Art. 7)</th><td>${c.tasaInteres}% anual</td></tr>
+      <tr><th>Forma de pago solicitada</th><td>${esc(textoModalidad(c))}</td></tr>
       <tr><th>Destino del credito (Art. 3)</th><td>${c.destino==='productivo'?'Actividad productiva':'Consumo'}</td></tr>
       <tr><th>Garante (Art. 12)</th><td>${esc(c.garante||'No aplica')}</td></tr>
       <tr><th>Conyuge (Art. 12b)</th><td>${esc(c.conyuge||'________________________')}</td></tr>
@@ -2503,7 +2918,7 @@ function genAprobacionCredito(credId){
       <tr><th style="width:40%">Monto</th><td>${fmt(c.monto)}</td></tr>
       <tr><th>Plazo</th><td>${c.plazoMeses} meses</td></tr>
       <tr><th>Tasa de interes</th><td>${c.tasaInteres}% anual</td></tr>
-      <tr><th>Sistema de amortizacion</th><td>Frances (cuota fija mensual)</td></tr>
+      <tr><th>Forma de pago</th><td>${esc(textoModalidad(c))}</td></tr>
       <tr><th>Fecha de resolucion</th><td>${fmtDate(c.fechaAprobacion||todayISO())}</td></tr>
     </table>
     ${aprobado?`<p>Conforme al Art. 13 del Reglamento, el desembolso se realizara dentro de las 72 horas posteriores a esta resolucion, los dias sabado en el horario de 16h00 a 18h30, respetando el orden de ingreso de las solicitudes.</p>`:`<p>Se notificara al/la solicitante los motivos de la negativa, quedando a salvo su derecho a presentar una nueva solicitud una vez subsanadas las observaciones.</p>`}
@@ -2528,7 +2943,7 @@ function genEntregaCredito(credId){
       <tr><th>Plazo</th><td>${c.plazoMeses} meses</td></tr>
       <tr><th>Tasa de interes</th><td>${c.tasaInteres}% anual</td></tr>
       <tr><th>Interes total a generarse en el plazo</th><td>${fmt(interesTotalCredito)}</td></tr>
-      <tr><th>Sistema de pago (Art. 6)</th><td>Amortizacion francesa, cuotas mensuales</td></tr>
+      <tr><th>Forma de pago (Art. 6)</th><td>${esc(textoModalidad(c))}</td></tr>
       <tr><th>Primera cuota</th><td>${c.tabla&&c.tabla[0]?fmtDate(c.tabla[0].fechaVenc):'-'}</td></tr>
       <tr><th>Ultima cuota</th><td>${c.tabla&&c.tabla.length?fmtDate(c.tabla[c.tabla.length-1].fechaVenc):'-'}</td></tr>
       <tr><th>Forma de calculo de mora (Art. 11)</th><td>${c.modoMora==='alFinalPlazo'?'Solo al vencer todo el plazo':'Por cada cuota vencida'} - ${fmt(DB.config.moraDiaria)} por dia</td></tr>
@@ -2771,6 +3186,7 @@ function aplicarDBRemota(nuevaDB){
   nuevaDB.fondos = Object.assign({social:0,desgravamen:0,riesgos:0}, nuevaDB.fondos||{});
   nuevaDB.fondosMovimientos = nuevaDB.fondosMovimientos||[];
   nuevaDB.waLog = Array.isArray(nuevaDB.waLog) ? nuevaDB.waLog : (DB.waLog||[]);
+  nuevaDB.asambleas = Array.isArray(nuevaDB.asambleas) ? nuevaDB.asambleas : (DB.asambleas||[]);
   nuevaDB.capitalComunitario = Array.isArray(nuevaDB.capitalComunitario) ? normalizarCapitalComunitario(nuevaDB.capitalComunitario) : normalizarCapitalComunitario(DB.capitalComunitario);
   DB = nuevaDB;
   saveDB(true);
@@ -2937,7 +3353,7 @@ function reiniciarDatosOperativos(){
   const confirmacion = prompt('Para confirmar, escriba la palabra BORRAR (en mayúsculas):');
   if(confirmacion !== 'BORRAR'){ toast('No se realizaron cambios — el texto no coincidió','err'); return; }
   DB.socios = []; DB.creditos = []; DB.ahorros = []; DB.movAhorros = []; DB.multas = [];
-  DB.fondos = { social:0, desgravamen:0, riesgos:0 }; DB.fondosMovimientos = []; DB.waLog = [];
+  DB.fondos = { social:0, desgravamen:0, riesgos:0 }; DB.fondosMovimientos = []; DB.waLog = []; DB.asambleas = [];
   DB.capitalComunitario = normalizarCapitalComunitario(DB.capitalComunitario).map(t=>({id:t.id, nombre:t.nombre, aportes:[], incluirEnSaldo:t.incluirEnSaldo}));
   saveDB(); toast('Datos borrados — la app está lista para socios reales'); render();
 }
@@ -2970,6 +3386,7 @@ function restaurarRespaldo(){
       DB.fondosMovimientos = DB.fondosMovimientos||[];
       DB.capitalComunitario = normalizarCapitalComunitario(DB.capitalComunitario);
       DB.waLog = Array.isArray(DB.waLog) ? DB.waLog : [];
+      DB.asambleas = Array.isArray(DB.asambleas) ? DB.asambleas : [];
       saveDB(); toast('Datos restaurados correctamente'); render();
     }catch(err){ toast('Archivo inválido','err'); }
   };
@@ -3001,6 +3418,7 @@ function showModal(title, desc, bodyHTML, onConfirm, hideConfirm){
     bg.addEventListener('click', (e)=>{ if(e.target===bg) closeModal(); });
   }
   _modalOnConfirm = onConfirm;
+  document.getElementById('modalInner').style.maxWidth = '';
   document.getElementById('modalInner').innerHTML = `
     <h3>${esc(title)}</h3>
     <div class="modal-desc">${esc(desc||'')}</div>
