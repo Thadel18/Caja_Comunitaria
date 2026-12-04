@@ -3,19 +3,20 @@
 // Cuando hay conexión, revisa en segundo plano si hay una versión nueva
 // del archivo y la guarda para la próxima vez que se abra la app.
 
-const CACHE_NAME = 'caja-osf-v10';
+const CACHE_NAME = 'caja-osf-v12';
 const ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
-  './logo.png'
+  './logo.png',
+  './reglamento.pdf'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
+    caches.open(CACHE_NAME).then((cache) => Promise.all(ASSETS.map((a) => cache.add(a).catch(() => null))))
   );
   self.skipWaiting();
 });

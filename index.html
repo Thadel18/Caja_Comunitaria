@@ -216,6 +216,8 @@ textarea{resize:vertical;min-height:70px}
 
 .leaf-divider{height:1px;background:linear-gradient(90deg,transparent,var(--oro-500),transparent);margin:24px 0}
 .helptext{font-size:12.5px;color:var(--tinta-suave);background:var(--verde-100);border-radius:10px;padding:10px 13px;margin-bottom:16px}
+@keyframes parpadeo{0%,100%{opacity:1}50%{opacity:.35}}
+.alarma-on{animation:parpadeo 1s infinite}
 </style>
 </head>
 <body>
@@ -237,6 +239,8 @@ textarea{resize:vertical;min-height:70px}
   💾 Ya pasó una semana sin descargar un respaldo — toca aquí para guardar una copia ahora
 </div>
 
+<div id="alarmaBanner" class="no-print alarma-on" style="display:none;background:#B5473A;color:#fff;padding:11px 14px;text-align:center;font-size:13.5px;font-weight:800;cursor:pointer" onclick="openAlarmaBalance()"></div>
+
 <div class="overlay" id="overlay" onclick="closeSidebar()"></div>
 
 <div id="app">
@@ -247,6 +251,7 @@ textarea{resize:vertical;min-height:70px}
       <div class="sub">Ahorro &amp; Crédito Comunitario</div>
     </div>
     <nav class="tabs" id="navTabs"></nav>
+    <div style="padding:0 10px 6px"><div id="alarmaBox" onclick="openAlarmaBalance()" style="cursor:pointer;border-radius:10px;padding:8px 10px;font-size:12px;font-weight:700;text-align:center;color:#fff;background:rgba(255,255,255,.08)">✅ Balance cuadrado</div></div>
     <div style="padding:0 10px 6px">
       <button id="syncNowBtn" class="btn btn-gold" style="width:100%;justify-content:center" onclick="sincronizarInteligente()">🔄 Sincronizar</button>
     </div>
@@ -261,6 +266,7 @@ textarea{resize:vertical;min-height:70px}
       <button class="hamburger" onclick="openSidebar()">☰</button>
       <div class="brand2"><img src="logo.png" alt="Logo" style="width:24px;height:24px;object-fit:contain"> Caja OSF</div>
       <div style="display:flex;align-items:center;gap:10px">
+        <span id="alarmaMobile" class="alarma-on" onclick="openAlarmaBalance()" style="display:none;cursor:pointer;font-size:20px" title="El balance no cuadra">🚨</span>
         <button id="syncNowBtnMobile" class="btn btn-gold btn-sm" style="padding:6px 10px" onclick="sincronizarInteligente()" title="Sincronizar">🔄</button>
         <span id="connDotMobile" style="font-size:11px">●</span>
       </div>
@@ -353,6 +359,7 @@ function loadDB(){
       parsed.capitalComunitario = normalizarCapitalComunitario(parsed.capitalComunitario);
       parsed.waLog = Array.isArray(parsed.waLog) ? parsed.waLog : [];
       parsed.asambleas = Array.isArray(parsed.asambleas) ? parsed.asambleas : [];
+      parsed.socios.sort(cmpSocios);
       parsed.ultimaModificacion = parsed.ultimaModificacion || new Date().toISOString();
       return parsed;
     }
@@ -360,11 +367,13 @@ function loadDB(){
   return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), waLog: [], asambleas: [], config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
 }
 function saveDB(sinMarcarModificacion){
+  if(Array.isArray(DB.socios)) DB.socios.sort(cmpSocios);
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
   localStorage.setItem(DB_KEY, JSON.stringify(DB));
   const t = document.getElementById('lastSaveTxt');
   if(t) t.textContent = 'Guardado ' + new Date().toLocaleTimeString('es-EC',{hour:'2-digit',minute:'2-digit'});
   refrescarBalanceSiVisible();
+  clearTimeout(window._alarmaTimer); window._alarmaTimer = setTimeout(()=>{ try{ actualizarAlarmaBalance(); }catch(e){} }, 300);
   if(!sinMarcarModificacion && DB.config.googleSheetsUrl && DB.config.googleSheetsAutoSync){
     clearTimeout(window._syncTimeout);
     window._syncTimeout = setTimeout(()=>sincronizarGoogleSheets(false), 3500);
@@ -383,6 +392,7 @@ const TABS = [
   {id:'whatsapp', label:'Mensajes WhatsApp', icon:'💬'},
   {id:'archivo', label:'Reglamento y Actas', icon:'📚'},
   {id:'fondos', label:'Fondos', icon:'💰'},
+  {id:'mora', label:'Mora cobrada', icon:'💸'},
   {id:'documentos', label:'Documentos', icon:'📄'},
   {id:'config', label:'Configuración', icon:'⚙️'},
   {id:'respaldo', label:'Respaldo de datos', icon:'🔄'},
@@ -407,6 +417,16 @@ function toast(msg, err){
 }
 
 /* ---------- Utilidades de negocio ---------- */
+function normTxt(t){ return String(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase(); }
+function cmpSocios(a,b){ return String(a.nombres||'').localeCompare(String(b.nombres||''),'es',{sensitivity:'base'}); }
+// Busca por apellido, nombre o cédula, en cualquier orden y sin importar tildes (ej.: "tanguila klever" o "1500...")
+function buscaCoincide(socio, q){
+  const tokens = normTxt(q).split(/\s+/).filter(Boolean);
+  if(!tokens.length) return true;
+  if(!socio) return false;
+  const hay = normTxt((socio.nombres||'')+' '+(socio.cedula||''));
+  return tokens.every(t=>hay.includes(t));
+}
 function sociosActivos(){ return DB.socios.filter(s=>s.estado==='activo'); }
 function socioById(id){ return DB.socios.find(s=>s.id===id); }
 function totalAportesSocio(socio){ return (socio.aportes||[]).reduce((a,x)=>a+Number(x.monto),0); }
@@ -711,24 +731,41 @@ function totalMovAhorro(tipo){
 }
 
 /* ---------- Fondos: ingresos, egresos y saldo (Art. 14 y 15) ---------- */
-function registrarMovimientoFondo(fondo, tipo, monto, concepto, socioId){
+function registrarMovimientoFondo(fondo, tipo, monto, concepto, socioId, extra){
   monto = round2(Math.abs(Number(monto)||0));
   if(monto<=0) return;
   DB.fondos[fondo] = round2((DB.fondos[fondo]||0) + (tipo==='egreso'? -monto : monto));
   DB.fondosMovimientos = DB.fondosMovimientos||[];
-  DB.fondosMovimientos.push({id:uid('fm'), fondo, tipo, monto, concepto:concepto||'', fecha:todayISO(), socioId:socioId||null});
+  const mv = {id:uid('fm'), fondo, tipo, monto, concepto:concepto||'', fecha:(extra&&extra.fecha)||todayISO(), socioId:socioId||null};
+  if(extra && extra.beneficiario) mv.beneficiario = extra.beneficiario;
+  if(extra && extra.ref) mv.ref = extra.ref;
+  DB.fondosMovimientos.push(mv);
 }
+const FONDO_NOMBRES = {social:'Fondo Social', desgravamen:'Fondo de Desgravamen', riesgos:'Fondo de Gestión de Riesgos'};
 function registrarEgresoFondo(fondo){
-  const nombres = {social:'Fondo Social', desgravamen:'Fondo de Desgravamen', riesgos:'Fondo de Gestión de Riesgos'};
   const saldo = DB.fondos[fondo]||0;
-  const montoStr = prompt(`Saldo actual de ${nombres[fondo]}: ${fmt(saldo)}\n\n¿Cuánto se retira?`, '');
-  if(montoStr===null) return;
-  const monto = Number(montoStr);
-  if(!monto || monto<=0){ toast('Monto inválido','err'); return; }
-  if(monto > saldo + 0.01){ toast('El monto supera el saldo disponible del fondo','err'); return; }
-  const concepto = prompt('Concepto del egreso (ej: apoyo a socio por calamidad doméstica, gasto de cobranza):','') || 'Egreso registrado manualmente';
-  registrarMovimientoFondo(fondo, 'egreso', monto, concepto);
-  saveDB(); toast('Egreso registrado'); if(currentTab==='fondos') renderFondos(document.getElementById('mainContent'));
+  showModal(`Registrar egreso — ${FONDO_NOMBRES[fondo]}`, `Saldo disponible del fondo: ${fmt(saldo)}`, `
+    <form id="egresoForm">
+      <div class="grid grid-2">
+        <div class="field"><label>Fecha del gasto *</label><input type="date" name="fecha" required value="${todayISO()}"></div>
+        <div class="field"><label>Monto (US$) *</label><input type="number" step="0.01" min="0.01" name="monto" required></div>
+      </div>
+      <div class="field"><label>¿En qué se gastó? *</label><input name="concepto" required placeholder="Ej: apoyo por calamidad doméstica, gasto de cobranza"></div>
+      <div class="grid grid-2">
+        <div class="field"><label>Socio beneficiario (si corresponde)</label><select name="socioId"><option value="">— Ninguno —</option>${sociosActivos().map(so=>`<option value="${so.id}">${esc(so.nombres)}</option>`).join('')}</select></div>
+        <div class="field"><label>Otro beneficiario / a quién se pagó</label><input name="beneficiario"></div>
+      </div>
+      <div class="field"><label>N° de comprobante, factura o resolución</label><input name="ref"></div>
+    </form>
+  `, ()=>{
+    const f = document.getElementById('egresoForm'); const d = Object.fromEntries(new FormData(f).entries());
+    const monto = Number(d.monto);
+    if(!monto || monto<=0){ toast('Monto inválido','err'); return false; }
+    if(!(d.concepto||'').trim()){ toast('Indique en qué se gastó','err'); return false; }
+    if(monto > (DB.fondos[fondo]||0) + 0.01){ toast('El monto supera el saldo disponible del fondo','err'); return false; }
+    registrarMovimientoFondo(fondo, 'egreso', monto, d.concepto.trim(), d.socioId||null, {fecha:d.fecha, beneficiario:(d.beneficiario||'').trim(), ref:(d.ref||'').trim()});
+    saveDB(); toast('Egreso registrado'); if(currentTab==='fondos') renderFondos(document.getElementById('mainContent')); return true;
+  });
 }
 
 /* ---------- Novación de créditos (Art. 10b) ---------- */
@@ -768,6 +805,7 @@ function render(){
     creditos: renderCreditos,
     multas: renderMultas,
     fondos: renderFondos,
+    mora: renderMoraCobrada,
     balance: renderBalance,
     whatsapp: renderWhatsApp,
     archivo: renderArchivo,
@@ -778,6 +816,7 @@ function render(){
   };
   main.innerHTML = '';
   (renderers[currentTab]||renderDashboard)(main);
+  actualizarAlarmaBalance();
 }
 
 /* ================= DASHBOARD ================= */
@@ -815,7 +854,7 @@ function renderDashboard(main){
       <div class="stat-card"><div class="lbl">Socios activos</div><div class="val">${activos}</div><div class="sub">${DB.socios.length} registrados en total</div></div>
       <div class="stat-card" style="cursor:pointer;border-color:var(--oro-500)" onclick="openCapitalTotalDetalle()" title="Ver cómo cuadra el capital total"><div class="lbl">💰 Capital total</div><div class="val">${fmt(round2(capital+totalCapitalComunitario()))}</div><div class="sub">Socios ${fmt(capital)} + comunitario ${fmt(totalCapitalComunitario())} · <strong>ver cuadre →</strong></div></div>
       <div class="stat-card"><div class="lbl">Ahorro voluntario</div><div class="val">${fmt(ahorroVoluntario)}</div><div class="sub">${DB.ahorros.filter(a=>a.tipo==='voluntario'&&a.estado!=='cerrado').length} cuentas</div></div>
-      <div class="stat-card"><div class="lbl">Ahorro a plazo fijo</div><div class="val">${fmt(ahorroPlazo)}</div><div class="sub">${DB.ahorros.filter(a=>a.tipo==='plazo'&&a.estado!=='cerrado').length} cuentas</div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openAhorroFijoDetalle()"><div class="lbl">Ahorro a plazo fijo</div><div class="val">${fmt(ahorroPlazo)}</div><div class="sub">${DB.ahorros.filter(a=>a.tipo==='plazo'&&a.estado!=='cerrado').length} cuentas · <strong>ver detalle →</strong></div></div>
     </div>
 
     <h3 style="margin:0 0 10px">Cartera de créditos <span style="font-size:12px;font-weight:500;color:var(--tinta-suave)">— semáforo: ${semaforoDot('verde')}al día &nbsp; ${semaforoDot('amarillo')}por vencer &nbsp; ${semaforoDot('rojo')}vencido</span></h3>
@@ -840,9 +879,9 @@ function renderDashboard(main){
 
     <h3 style="margin:0 0 10px">Fondos</h3>
     <div class="grid grid-3" style="margin-bottom:22px">
-      <div class="stat-card"><div class="lbl">Fondo social</div><div class="val">${fmt(DB.fondos.social)}</div><div class="sub">Apoyo comunitario</div></div>
-      <div class="stat-card"><div class="lbl">Fondo de desgravamen</div><div class="val">${fmt(DB.fondos.desgravamen)}</div><div class="sub">Cobertura por fallecimiento</div></div>
-      <div class="stat-card"><div class="lbl">Fondo de gestión de riesgos</div><div class="val">${fmt(DB.fondos.riesgos)}</div><div class="sub">Cobranza preventiva/extrajudicial</div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('social','ing')"><div class="lbl">Fondo social</div><div class="val">${fmt(DB.fondos.social)}</div><div class="sub">Apoyo comunitario · <strong>ver detalle →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('desgravamen','ing')"><div class="lbl">Fondo de desgravamen</div><div class="val">${fmt(DB.fondos.desgravamen)}</div><div class="sub">Cobertura por fallecimiento · <strong>ver detalle →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('riesgos','ing')"><div class="lbl">Fondo de gestión de riesgos</div><div class="val">${fmt(DB.fondos.riesgos)}</div><div class="sub">Cobranza preventiva/extrajudicial · <strong>ver detalle →</strong></div></div>
     </div>
 
     <div class="leaf-divider"></div>
@@ -915,7 +954,7 @@ function renderSocios(main){
       <button class="btn btn-primary" onclick="openSocioForm()">+ Nuevo socio</button>
     </div>
     <div class="searchbar">
-      <input id="socioSearch" placeholder="Buscar por nombre o cédula..." oninput="renderSociosTabla()">
+      <input id="socioSearch" placeholder="Buscar por apellido, nombre o cédula..." oninput="renderSociosTabla()">
       <select id="socioFiltro" onchange="renderSociosTabla()">
         <option value="todos">Todos los estados</option>
         <option value="activo">Activos</option>
@@ -929,10 +968,10 @@ function renderSocios(main){
 function renderSociosTabla(){
   const wrap = document.getElementById('sociosTablaWrap');
   if(!wrap) return;
-  const q = (document.getElementById('socioSearch')?.value||'').toLowerCase();
+  const q = (document.getElementById('socioSearch')?.value||'');
   const filtro = document.getElementById('socioFiltro')?.value||'todos';
   let list = DB.socios.filter(s=>{
-    const matchQ = !q || s.nombres.toLowerCase().includes(q) || (s.cedula||'').includes(q);
+    const matchQ = buscaCoincide(s, q);
     const matchF = filtro==='todos' || s.estado===filtro;
     return matchQ && matchF;
   });
@@ -1013,7 +1052,7 @@ function openSocioDetalle(id){
     <div class="leaf-divider"></div>
     <h3 style="margin-bottom:8px">Historial de aportes</h3>
     <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Monto</th></tr></thead><tbody>
-      ${(s.aportes||[]).map(a=>`<tr><td>${fmtDate(a.fecha)}</td><td>${esc(a.tipo)}</td><td>${fmt(a.monto)}</td></tr>`).join('') || '<tr><td colspan="3" style="color:var(--tinta-suave)">Sin aportes registrados</td></tr>'}
+      ${(s.aportes||[]).map(a=>`<tr><td>${fmtDate(a.fecha)}</td><td>${esc((a.rubro?a.rubro+' · ':'')+a.tipo)}</td><td>${fmt(a.monto)}</td></tr>`).join('') || '<tr><td colspan="3" style="color:var(--tinta-suave)">Sin aportes registrados</td></tr>'}
     </tbody></table></div>
     <div class="modal-actions" style="justify-content:space-between">
       <div style="display:flex;gap:8px">
@@ -1059,19 +1098,23 @@ function renderAportes(main){
   main.innerHTML = `
     <div class="topbar">
       <div><h2>Aportes de Capital</h2><p class="desc">Aporte inicial ${fmt(DB.config.aporteInicial)} · Aporte mensual mínimo ${fmt(DB.config.aporteMensual)} · Tope ${fmt(DB.config.aporteMaximo)} por socio (Art. 1–3).</p></div>
-      <button class="btn btn-primary" onclick="openAporteForm()">+ Registrar aporte</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-gold" onclick="openAporteRubroMasivo()">➕ Aplicar un rubro a varios socios</button><button class="btn btn-primary" onclick="openAporteForm()">+ Registrar aporte</button></div>
     </div>
     <div class="grid grid-3" style="margin-bottom:18px">
       <div class="stat-card"><div class="lbl">Capital social total</div><div class="val">${fmt(total)}</div><div class="sub">Aporte de los socios</div></div>
       <div class="stat-card"><div class="lbl">Capital social comunitario</div><div class="val">${fmt(totalCapitalComunitario())}</div><div class="sub">Tractor, caja antigua, proyectos...</div></div>
       <div class="stat-card"><div class="lbl">Capital total (socios + comunitario)</div><div class="val">${fmt(total+totalCapitalComunitario())}</div></div>
     </div>
-    <div class="table-wrap"><table><thead><tr><th>Socio</th><th>Aportado</th><th>Meta ($${DB.config.aporteMaximo})</th><th>Progreso</th></tr></thead><tbody>
+    <div class="table-wrap"><table><thead><tr><th>Socio</th><th>Aportado</th><th>Falta para la meta (${fmt(DB.config.aporteMaximo)})</th><th>Por rubro</th><th>Progreso</th><th></th></tr></thead><tbody>
     ${sociosActivos().map(s=>{
       const t = totalAportesSocio(s); const pct = Math.min(100, Math.round(t/DB.config.aporteMaximo*100));
-      return `<tr><td>${esc(s.nombres)}</td><td>${fmt(t)}</td><td>${fmt(DB.config.aporteMaximo)}</td>
-      <td><div style="background:var(--crema-2);border-radius:6px;height:9px;width:140px;overflow:hidden"><div style="background:var(--verde-500);height:100%;width:${pct}%"></div></div><span style="font-size:11px;color:var(--tinta-suave)">${pct}%</span></td></tr>`;
-    }).join('') || '<tr><td colspan="4" class="empty">No hay socios activos.</td></tr>'}
+      const falta = Math.max(0, round2(DB.config.aporteMaximo - t));
+      const rub = aportesPorRubro(s);
+      return `<tr><td>${esc(s.nombres)}</td><td>${fmt(t)}</td><td>${falta>0?fmt(falta):'<span class="badge ok">Meta cumplida</span>'}</td>
+      <td style="font-size:12px">${rub.map(([r,v])=>`${esc(r)}: <strong>${fmt(v)}</strong>`).join('<br>') || '—'}</td>
+      <td><div style="background:var(--crema-2);border-radius:6px;height:9px;width:120px;overflow:hidden"><div style="background:var(--verde-500);height:100%;width:${pct}%"></div></div><span style="font-size:11px;color:var(--tinta-suave)">${pct}%</span></td>
+      <td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="openAporteSocio('${s.id}')">Detalle</button> <button class="btn btn-sm btn-primary" onclick="openAporteForm('${s.id}')">+ Aporte</button></td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="empty">No hay socios activos.</td></tr>'}
     </tbody></table></div>
     ${renderCapitalComunitarioSeccion()}
   `;
@@ -1166,8 +1209,12 @@ function moraCobradaParaFondoCredito(){
 function capitalPrestadoPendiente(){
   return round2(DB.creditos.filter(c=>c.estado==='desembolsado').reduce((a,c)=>a+Math.max(0, c.monto - capitalPagadoCredito(c)),0));
 }
+function ahorroPlazoVigente(a){
+  const plazo = Number(a.plazoMeses)||0;
+  return plazo===0 || sumarMeses(a.fechaApertura, plazo) >= todayISO();
+}
 function ahorroPlazoParaCreditos(){
-  return round2(DB.ahorros.filter(a=>a.tipo==='plazo' && a.estado!=='cerrado').reduce((acc,a)=>{
+  return round2(DB.ahorros.filter(a=>a.tipo==='plazo' && a.estado!=='cerrado' && ahorroPlazoVigente(a)).reduce((acc,a)=>{
     const interes = DB.movAhorros.filter(m=>m.ahorroId===a.id && m.tipo==='interes').reduce((x,m)=>x+Number(m.monto),0);
     return acc + Math.max(0, a.saldo - interes);
   },0));
@@ -1242,23 +1289,106 @@ function openSaldoDetalle(){
   `, null, true);
 }
 
-function openAporteForm(){
+const RUBROS_DEF = ['Aporte en efectivo','Proyecto gallinas ponedoras','Tractor','Caja comunitaria antigua'];
+function rubrosCapital(){ return (Array.isArray(DB.config.rubrosCapital) && DB.config.rubrosCapital.length) ? DB.config.rubrosCapital : RUBROS_DEF.slice(); }
+function aportesPorRubro(so){
+  const m = {}; (so.aportes||[]).forEach(a=>{ const r = a.rubro || 'Aporte en efectivo'; m[r] = round2((m[r]||0) + Number(a.monto)); });
+  return Object.entries(m);
+}
+function rubroDesdeForm(d){
+  const r = ((d.rubroNuevo||'').trim()) || d.rubro || 'Aporte en efectivo';
+  const lista = rubrosCapital();
+  if(!lista.some(x=>x.toLowerCase()===r.toLowerCase())) DB.config.rubrosCapital = lista.concat([r]);
+  else if(!Array.isArray(DB.config.rubrosCapital)) DB.config.rubrosCapital = lista.slice();
+  return r;
+}
+function rubroCamposHTML(sel){
+  return `<div class="grid grid-2"><div class="field"><label>Rubro / de dónde viene el aporte</label><select name="rubro">${rubrosCapital().map(r=>`<option ${r===sel?'selected':''}>${esc(r)}</option>`).join('')}</select></div>
+    <div class="field"><label>¿Otro rubro nuevo?</label><input name="rubroNuevo" placeholder="Escríbalo aquí si no está en la lista"></div></div>`;
+}
+function aporteInfoSocio(form){
+  const box = document.getElementById('aporteInfo'); if(!form || !box) return;
+  const so = socioById(form.elements.socioId.value); if(!so){ box.textContent=''; return; }
+  const t = totalAportesSocio(so), meta = Number(DB.config.aporteMaximo)||0, monto = Number(form.elements.monto.value)||0;
+  const falta = Math.max(0, round2(meta - t)); const quedaria = round2(t + monto);
+  box.innerHTML = `Aportado hasta hoy: <strong>${fmt(t)}</strong> · Meta: ${fmt(meta)} · Falta: <strong>${fmt(falta)}</strong><br>Con este aporte quedaría en <strong>${fmt(quedaria)}</strong>${quedaria>meta+0.001?' <span style="color:var(--rojo)">(supera la meta)</span>':(Math.abs(quedaria-meta)<0.005?' ✔ meta cumplida':'')}`;
+}
+function openAporteForm(socioIdPre){
   if(!sociosActivos().length){ toast('Registre primero un socio','err'); return; }
-  showModal('Registrar aporte de capital', 'Se sumará al historial de aportes del socio seleccionado.', `
-    <form id="aporteForm">
-      <div class="field"><label>Socio *</label><select name="socioId" required>${sociosActivos().map(s=>`<option value="${s.id}">${esc(s.nombres)}</option>`).join('')}</select></div>
+  showModal('Registrar aporte de capital', 'Se suma al capital social del socio. Indique el rubro (ej.: proyecto de gallinas ponedoras) para seguir sumando hasta la meta.', `
+    <form id="aporteForm" onchange="aporteInfoSocio(this)" oninput="aporteInfoSocio(this)">
+      <div class="field"><label>Socio *</label><select name="socioId" required>${sociosActivos().map(s=>`<option value="${s.id}" ${s.id===socioIdPre?'selected':''}>${esc(s.nombres)}</option>`).join('')}</select></div>
       <div class="grid grid-2">
         <div class="field"><label>Fecha *</label><input type="date" name="fecha" required value="${todayISO()}"></div>
         <div class="field"><label>Monto (US$) *</label><input type="number" step="0.01" min="0.01" name="monto" required value="${DB.config.aporteMensual}"></div>
       </div>
-      <div class="field"><label>Tipo</label><select name="tipo"><option value="adicional">Aporte mensual adicional</option><option value="otro">Otro aporte decidido en asamblea</option></select></div>
+      ${rubroCamposHTML()}
+      <div class="field"><label>Tipo</label><select name="tipo"><option value="adicional">Aporte mensual adicional</option><option value="otro">Otro aporte decidido en asamblea o resolución</option></select></div>
+      <div class="helptext" id="aporteInfo"></div>
     </form>
   `, ()=>{
     const f = document.getElementById('aporteForm'); const d = Object.fromEntries(new FormData(f).entries());
-    const s = socioById(d.socioId); if(!s) return false;
-    s.aportes.push({id:uid('ap'), fecha:d.fecha, monto:Number(d.monto), tipo:d.tipo, concepto:d.tipo==='adicional'?'Aporte mensual adicional':'Aporte extraordinario'});
+    const so = socioById(d.socioId); if(!so) return false;
+    const monto = Number(d.monto); if(!monto || monto<=0){ toast('Ingrese un monto válido','err'); return false; }
+    const meta = Number(DB.config.aporteMaximo)||0; const total = totalAportesSocio(so);
+    if(meta>0 && total+monto > meta+0.001 && !confirm(`Con este aporte ${so.nombres} quedaría en ${fmt(total+monto)} y la meta es ${fmt(meta)}. ¿Registrarlo de todas formas?`)) return false;
+    const rubro = rubroDesdeForm(d);
+    so.aportes.push({id:uid('ap'), fecha:d.fecha, monto, tipo:d.tipo, rubro, concepto:d.tipo==='adicional'?'Aporte mensual adicional':'Aporte extraordinario'});
     saveDB(); toast('Aporte registrado'); renderAportes(document.getElementById('mainContent')); return true;
   });
+  setTimeout(()=>aporteInfoSocio(document.getElementById('aporteForm')),30);
+}
+function openAporteSocio(id){
+  const so = socioById(id); if(!so) return;
+  const lista = (so.aportes||[]).slice().sort((a,b)=>b.fecha.localeCompare(a.fecha));
+  const t = totalAportesSocio(so), meta = Number(DB.config.aporteMaximo)||0;
+  showModal(`Aportes de ${so.nombres}`, `Aportado ${fmt(t)} de la meta de ${fmt(meta)} — falta ${fmt(Math.max(0, round2(meta-t)))}`, `
+    <div class="table-wrap" style="margin-bottom:12px"><table><thead><tr><th>Rubro</th><th>Total</th></tr></thead><tbody>${aportesPorRubro(so).map(([r,v])=>`<tr><td>${esc(r)}</td><td>${fmt(v)}</td></tr>`).join('') || '<tr><td colspan="2" style="color:var(--tinta-suave)">Sin aportes</td></tr>'}</tbody></table></div>
+    <div class="table-wrap" style="max-height:34vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>Rubro</th><th>Tipo</th><th>Monto</th><th></th></tr></thead><tbody>
+      ${lista.map(a=>`<tr><td>${fmtDate(a.fecha)}</td><td>${esc(a.rubro||'Aporte en efectivo')}</td><td>${esc(a.tipo)}</td><td>${fmt(a.monto)}</td><td><button class="btn btn-sm btn-danger" onclick="eliminarAporteSocio('${so.id}','${a.id}')">🗑️</button></td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">Sin aportes</td></tr>'}
+    </tbody></table></div>
+    <div class="modal-actions" style="justify-content:flex-start"><button class="btn btn-primary btn-sm" onclick="closeModal();openAporteForm('${so.id}')">+ Registrar aporte a este socio</button></div>
+  `, null, true);
+}
+function eliminarAporteSocio(socioId, aporteId){
+  const so = socioById(socioId); if(!so) return;
+  if(!confirm('¿Eliminar este aporte? Esta acción no se puede deshacer.')) return;
+  so.aportes = so.aportes.filter(a=>a.id!==aporteId);
+  saveDB(); toast('Aporte eliminado'); closeModal(); renderAportes(document.getElementById('mainContent'));
+}
+function openAporteRubroMasivo(){
+  const lista = sociosActivos(); if(!lista.length){ toast('Registre primero a los socios','err'); return; }
+  const meta = Number(DB.config.aporteMaximo)||0;
+  const filas = lista.map(so=>{ const t = totalAportesSocio(so); const falta = Math.max(0, round2(meta-t));
+    return `<tr><td style="text-align:center"><input type="checkbox" style="width:auto" name="s_${so.id}" ${falta>0?'checked':''}></td><td>${esc(so.nombres)}</td><td>${fmt(t)}</td><td>${falta>0?fmt(falta):'<span class="badge ok">Meta cumplida</span>'}</td></tr>`; }).join('');
+  showModal('Aplicar un rubro a varios socios', 'Ejemplo: la resolución indica que el proyecto de gallinas ponedoras suma US$ 30 al capital social de cada socio.', `
+    <form id="aporteMasivoForm">
+      <div class="grid grid-2">
+        <div class="field"><label>Monto por socio (US$) *</label><input type="number" step="0.01" min="0.01" name="monto" required value="30"></div>
+        <div class="field"><label>Fecha *</label><input type="date" name="fecha" required value="${todayISO()}"></div>
+      </div>
+      ${rubroCamposHTML('Proyecto gallinas ponedoras')}
+      <div class="field"><label>Resolución / referencia</label><input name="ref" placeholder="Ej: Resolución de Asamblea N° 3"></div>
+      <div class="field"><label><input type="checkbox" name="limitar" checked style="width:auto;display:inline-block;margin-right:6px">No pasar de la meta (a quien le falte menos, se le suma solo lo que falta)</label></div>
+      <div class="table-wrap" style="max-height:36vh;overflow:auto"><table><thead><tr><th style="position:sticky;top:0;background:var(--crema-2)"></th><th style="position:sticky;top:0;background:var(--crema-2)">Socio/a</th><th style="position:sticky;top:0;background:var(--crema-2)">Aportado</th><th style="position:sticky;top:0;background:var(--crema-2)">Falta para la meta</th></tr></thead><tbody>${filas}</tbody></table></div>
+    </form>
+  `, ()=>{
+    const f = document.getElementById('aporteMasivoForm'); const fd = new FormData(f); const d = Object.fromEntries(fd.entries());
+    const monto = Number(d.monto); if(!monto || monto<=0){ toast('Ingrese un monto válido','err'); return false; }
+    const rubro = rubroDesdeForm(d); const limitar = fd.has('limitar');
+    let n = 0, total = 0;
+    lista.forEach(so=>{
+      if(!fd.has('s_'+so.id)) return;
+      let m = monto;
+      if(limitar) m = Math.min(monto, Math.max(0, round2(meta - totalAportesSocio(so))));
+      m = round2(m); if(m<=0.004) return;
+      so.aportes.push({id:uid('ap'), fecha:d.fecha, monto:m, tipo:'otro', rubro, concepto:(d.ref||'').trim() ? `Resolución: ${(d.ref||'').trim()}` : `Aporte por rubro: ${rubro}`});
+      n++; total = round2(total+m);
+    });
+    if(!n){ toast('No se aplicó ningún aporte (todos llegaron a la meta o no marcó socios)','err'); return false; }
+    saveDB(); toast(`Rubro aplicado a ${n} socio(s) por ${fmt(total)}`); renderAportes(document.getElementById('mainContent')); return true;
+  });
+  document.getElementById('modalInner').style.maxWidth = '760px';
 }
 
 /* ================= AHORROS ================= */
@@ -1397,17 +1527,17 @@ function renderCreditos(main){
       </div>
     </div>
     <div class="pill-nav" id="credFiltroPills">
-      ${['todos','solicitado','aprobado','al_dia','por_vencer','vencido','cancelado','novado','rechazado'].map(k=>`<button data-k="${k}" class="${k==='todos'?'active':''}" onclick="filtrarCreditos('${k}')">${credLabel(k)}</button>`).join('')}
+      ${['todos','solicitado','aprobado','al_dia','por_vencer','vencido','cancelado','novado','resolucion','adm_anterior','rechazado'].map(k=>`<button data-k="${k}" class="${k==='todos'?'active':''}" onclick="filtrarCreditos('${k}')">${credLabel(k)}</button>`).join('')}
     </div>
     <div class="searchbar">
-      <input id="credSearch" placeholder="Buscar por nombre o cédula..." oninput="renderCreditosTabla()">
+      <input id="credSearch" placeholder="Buscar por apellido, nombre o cédula..." oninput="renderCreditosTabla()">
     </div>
     <div id="creditosWrap"></div>
   `;
   window._credFiltro='todos';
   renderCreditosTabla();
 }
-function credLabel(k){ return {todos:'Todos', solicitado:'Solicitados', aprobado:'Aprobados', al_dia:'Al dia', por_vencer:'Por vencer', vencido:'Vencidos', cancelado:'Cancelados', novado:'Novados', rechazado:'Rechazados'}[k]||k; }
+function credLabel(k){ return {todos:'Todos', solicitado:'Solicitados', aprobado:'Aprobados', al_dia:'Al dia', por_vencer:'Por vencer', vencido:'Vencidos', cancelado:'Cancelados', novado:'Novados', resolucion:'📜 Con resolución', adm_anterior:'🏛️ Adm. anterior', rechazado:'Rechazados'}[k]||k; }
 function filtrarCreditos(k){
   window._credFiltro = k;
   document.querySelectorAll('#credFiltroPills button').forEach(b=>b.classList.toggle('active', b.dataset.k===k));
@@ -1421,11 +1551,12 @@ function renderCreditosTabla(){
   let list = DB.creditos.filter(c=>{
     if(filtro!=='todos'){
       if(semMap[filtro]){ if(!(c.estado==='desembolsado' && creditoSemaforo(c)===semMap[filtro])) return false; }
+      else if(filtro==='resolucion' || filtro==='adm_anterior'){ if(!(c.marca && c.marca.tipo===filtro)) return false; }
       else if(c.estado!==filtro) return false;
     }
     if(q){
       const s = socioById(c.solicitanteId);
-      const match = s && (s.nombres.toLowerCase().includes(q) || (s.cedula||'').toLowerCase().includes(q));
+      const match = s && buscaCoincide(s, q);
       if(!match) return false;
     }
     return true;
@@ -1436,11 +1567,11 @@ function renderCreditosTabla(){
     const s = socioById(c.solicitanteId);
     const sem = creditoSemaforo(c);
     const mora = totalMoraCredito(c);
-    return `<tr><td>${c.estado==='desembolsado'?semaforoDot(sem):''}</td><td>#${c.numero}</td><td>${esc(s?s.nombres:'-')}</td><td>${fmt(c.monto)}</td><td>${fmt(interesTotalCredito(c))}</td><td>${fmt(totalConInteresCredito(c))}</td>
+    return `<tr style="${c.marca&&c.marca.resaltar?'background:#FFF4CC':''}"><td>${c.estado==='desembolsado'?semaforoDot(sem):''}</td><td>#${c.numero}</td><td>${esc(s?s.nombres:'-')}${marcaBadge(c)}</td><td>${fmt(c.monto)}</td><td>${fmt(interesTotalCredito(c))}</td><td>${fmt(totalConInteresCredito(c))}</td>
     <td><strong>${c.estado==='desembolsado'?fmt(saldoPendienteCredito(c)):(c.estado==='cancelado'?fmt(0):'—')}</strong></td><td>${c.plazoMeses} meses</td><td>${c.tasaInteres}%</td>
     <td>${mora>0?`<strong style="color:var(--rojo)">${fmt(mora)}</strong>`:'-'}</td>
     <td>${estadoBadge(c.estado, sem)}</td>
-    <td><button class="btn btn-sm btn-ghost" onclick="openCreditoDetalle('${c.id}')">Ver</button></td></tr>`;
+    <td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="openCreditoDetalle('${c.id}')">Ver</button> <button class="btn btn-sm btn-ghost" title="Marcar / resaltar" onclick="openMarcarCredito('${c.id}')">🏷️</button></td></tr>`;
   }).join('')}
   </tbody></table></div>`;
 }
@@ -1577,6 +1708,7 @@ function openCreditoDetalle(id){
     </div>
     <p><strong>Plazo:</strong> ${c.plazoMeses} meses &nbsp; <strong>Tasa:</strong> ${c.tasaInteres}% anual &nbsp; <strong>Destino:</strong> ${c.destino==='productivo'?'Productivo':'Consumo'}</p>
     <p><strong>Forma de pago:</strong> ${esc(textoModalidad(c))}</p>
+    ${marcaDetalleHTML(c)}
     <p><strong>Garante:</strong> ${esc(c.garante||'No aplica')} &nbsp; <strong>Conyuge:</strong> ${esc(c.conyuge||'-')}</p>
     <p><strong>Estado:</strong> ${estadoBadge(c.estado, sem)} ${c.estado==='desembolsado'?semaforoDot(sem):''}</p>
   `;
@@ -1628,10 +1760,43 @@ function openCreditoDetalle(id){
   } else if(c.estado==='aprobado'){
     acciones += `<button class="btn btn-gold btn-sm" onclick="desembolsarCredito('${c.id}')">Registrar desembolso</button>`;
   }
+  acciones += `<button class="btn btn-ghost btn-sm" onclick="closeModal();openMarcarCredito('${c.id}')">🏷️ Marcar / resaltar</button>`;
   if(c.estado==='solicitado' || c.estado==='aprobado') acciones += `<button class="btn btn-ghost btn-sm" onclick="closeModal();openEditarCondiciones('${c.id}')">✏️ Editar condiciones</button>`;
   acciones += `<button class="btn btn-danger btn-sm" onclick="eliminarCredito('${c.id}')">🗑️ Eliminar</button>`;
   acciones += '</div></div>';
   showModal(`Credito #${c.numero} - ${s?s.nombres:'-'}`, `Solicitado el ${fmtDate(c.fechaSolicitud)}`, body+acciones, null, true);
+}
+function marcaBadge(c){
+  if(!c.marca || !c.marca.tipo) return '';
+  const t = c.marca.tipo==='resolucion' ? '📜 Resolución' : '🏛️ Adm. anterior';
+  return ` <span class="badge warn" title="${esc((c.marca.ref||'')+(c.marca.nota?' — '+c.marca.nota:''))}">${t}</span>`;
+}
+function marcaDetalleHTML(c){
+  if(!c.marca || !c.marca.tipo) return '';
+  const t = c.marca.tipo==='resolucion' ? 'Crédito retrasado con beneficio de una resolución' : 'Crédito de la administración anterior';
+  return `<p style="background:#FFF4CC;border-radius:8px;padding:7px 10px"><strong>Marca:</strong> ${t}${c.marca.ref?` — ${esc(c.marca.ref)}`:''}${c.marca.nota?`<br><span style="font-size:12.5px">${esc(c.marca.nota)}</span>`:''}</p>`;
+}
+function openMarcarCredito(credId){
+  const c = DB.creditos.find(x=>x.id===credId); if(!c) return;
+  const so = socioById(c.solicitanteId); const m = c.marca||{};
+  showModal(`Marcar crédito #${c.numero}`, `${so?so.nombres:''} — sirve para diferenciarlo en la lista y en el Balance.`, `
+    <form id="marcaForm">
+      <div class="field"><label>Tipo de crédito</label>
+        <select name="tipo">
+          <option value="" ${!m.tipo?'selected':''}>Normal (sin marca)</option>
+          <option value="resolucion" ${m.tipo==='resolucion'?'selected':''}>Retrasado, con beneficio de una resolución</option>
+          <option value="adm_anterior" ${m.tipo==='adm_anterior'?'selected':''}>Crédito de la administración anterior</option>
+        </select></div>
+      <div class="field"><label>Resolución o referencia</label><input name="ref" value="${esc(m.ref||'')}" placeholder="Ej: Resolución de Asamblea N° 2 — condonación de mora"></div>
+      <div class="field"><label>Observación</label><textarea name="nota" style="min-height:60px">${esc(m.nota||'')}</textarea></div>
+      <div class="field"><label><input type="checkbox" name="resaltar" style="width:auto;display:inline-block;margin-right:6px" ${(m.tipo ? m.resaltar : true) ? 'checked' : ''}>Resaltar este crédito en la lista (fondo amarillo)</label></div>
+    </form>
+  `, ()=>{
+    const f = document.getElementById('marcaForm'); const fd = new FormData(f); const d = Object.fromEntries(fd.entries());
+    if(!d.tipo){ delete c.marca; }
+    else { c.marca = {tipo:d.tipo, ref:(d.ref||'').trim(), nota:(d.nota||'').trim(), resaltar: fd.has('resaltar'), fecha: todayISO()}; }
+    saveDB(); toast(d.tipo ? 'Crédito marcado' : 'Marca quitada'); if(currentTab==='creditos') renderCreditosTabla(); return true;
+  });
 }
 function openEditarCondiciones(credId){
   const c = DB.creditos.find(x=>x.id===credId); if(!c) return;
@@ -2011,9 +2176,9 @@ function renderTarjetaFondo(key, label){
   return `<div class="card">
     <h3 style="margin-top:0">${label}</h3>
     <div class="grid grid-3" style="margin-bottom:10px">
-      <div class="stat-card" style="padding:8px"><div class="lbl" style="font-size:10px">Ingresos</div><div class="val" style="font-size:14px">${fmt(ingresos)}</div></div>
-      <div class="stat-card" style="padding:8px"><div class="lbl" style="font-size:10px">Egresos</div><div class="val" style="font-size:14px">${fmt(egresos)}</div></div>
-      <div class="stat-card" style="padding:8px"><div class="lbl" style="font-size:10px">Saldo</div><div class="val" style="font-size:14px">${fmt(DB.fondos[key]||0)}</div></div>
+      <div class="stat-card" style="padding:8px;cursor:pointer" onclick="openFondoDetalle('${key}','ing')" title="Ver de dónde proviene"><div class="lbl" style="font-size:10px">Ingresos ▸</div><div class="val" style="font-size:14px">${fmt(ingresos)}</div></div>
+      <div class="stat-card" style="padding:8px;cursor:pointer" onclick="openFondoDetalle('${key}','egr')" title="Ver en qué se gastó"><div class="lbl" style="font-size:10px">Egresos ▸</div><div class="val" style="font-size:14px">${fmt(egresos)}</div></div>
+      <div class="stat-card" style="padding:8px;cursor:pointer" onclick="openFondoDetalle('${key}','ing')" title="Ver de dónde proviene el saldo"><div class="lbl" style="font-size:10px">Saldo ▸</div><div class="val" style="font-size:14px">${fmt(DB.fondos[key]||0)}</div></div>
     </div>
     <button class="btn btn-danger btn-sm" style="margin-bottom:10px" onclick="registrarEgresoFondo('${key}')">− Registrar egreso</button>
     ${renderResumenFondoPorSocio(movs)}
@@ -2102,6 +2267,10 @@ function calcularBalanceAnual(anio){
   const morosidad = cartera.total>0 ? cartera.vencida/cartera.total*100 : 0;
   const topMora = desemb.filter(c=>creditoEnMora(c)).map(c=>({socio:socioById(c.solicitanteId), saldo:saldoCredito(c), mora:totalMoraCredito(c)})).sort((a,b)=>b.saldo-a.saldo).slice(0,5);
 
+  const carteraResol = round2(desemb.filter(c=>c.marca&&c.marca.tipo==='resolucion').reduce((a,c)=>a+saldoCredito(c),0));
+  const carteraAdmAnt = round2(desemb.filter(c=>c.marca&&c.marca.tipo==='adm_anterior').reduce((a,c)=>a+saldoCredito(c),0));
+  const nResol = desemb.filter(c=>c.marca&&c.marca.tipo==='resolucion').length, nAdmAnt = desemb.filter(c=>c.marca&&c.marca.tipo==='adm_anterior').length;
+
   // ----- Mora -----
   const historial = []; DB.creditos.forEach(c=>(c.historialMora||[]).forEach(h=>historial.push(h)));
   const moraCobradaAnio = sumar(historial.filter(h=>h.tipo==='cobro' && enAnio(h.fecha, A)).map(h=>h.monto));
@@ -2135,7 +2304,7 @@ function calcularBalanceAnual(anio){
 
   // ----- Fondos -----
   const fm = (DB.fondosMovimientos||[]).filter(m=>enAnio(m.fecha, A));
-  const esReversion = m=>/^Reversi/i.test(m.concepto||'');
+  const esReversion = m=>/^(Reversi|Saldo inicial)/i.test(m.concepto||'');
   const statFondo = k=>({
     saldo: round2(DB.fondos[k]||0),
     ingresos: sumar(fm.filter(m=>m.fondo===k && m.tipo==='ingreso').map(m=>m.monto)),
@@ -2204,7 +2373,7 @@ function calcularBalanceAnual(anio){
 
   return { anio:Number(anio), A, colocados, colocadoBruto, colocadoNeto, colocadoMes, cobradoCapital, cobradoInteres, cobradoTotal, recuperadoMes, interesMes, interesProgramado,
     promedioMonto, promedioPlazo, productivos, consumo, aSocios, aExternos, porNovacion, novacionesAnio, canceladosAnio, solicitudesAnio, rechazadosAnio, pendientes,
-    semaforo, cartera, morosidad, topMora, moraCobradaAnio, moraCondonadaAnio, moraMes, moraPendiente,
+    carteraResol, carteraAdmAnt, nResol, nAdmAnt, semaforo, cartera, morosidad, topMora, moraCobradaAnio, moraCondonadaAnio, moraMes, moraPendiente,
     multasCobradasAnio, multasMes, multasPorTipo, justificadas, multasPendientes,
     depositosAnio, retirosAnio, interesAhorroAnio, depositosMes, retirosMes, ahorros, cuentasActivas, ahorristas,
     asambleasAnio, asistenciaProm, fondos, apoyosSociales, aportesSociosMes, aportesSociosAnio, aportesComMes, aportesComAnio, comPorTipo, capitalSocial, capitalComunitario,
@@ -2362,6 +2531,8 @@ function renderBalance(main){
         ${balFila('Mora pendiente de cobro (hoy)', fmt(m.moraPendiente), true)}
         ${balFila('Cartera vigente (al día)', fmt(m.cartera.vigente))}
         ${balFila('Cartera vencida', fmt(m.cartera.vencida))}
+        ${balFila(`Créditos con beneficio de resolución (${m.nResol})`, fmt(m.carteraResol))}
+        ${balFila(`Créditos de la administración anterior (${m.nAdmAnt})`, fmt(m.carteraAdmAnt))}
         ${balFila('Índice de morosidad', m.cartera.total>0 ? m.morosidad.toFixed(1)+'%' : '—', true)}
       </tbody></table></div></div>
     </div>
@@ -2769,6 +2940,202 @@ async function docsBorrar(id){
   catch(e){ toast('No se pudo eliminar','err'); }
 }
 
+/* ================= DETALLE DE FONDOS: de dónde proviene el saldo y en qué se gastó ================= */
+function clasificarOrigenFondo(m){
+  const c = m.concepto||'';
+  if(/^Distribución de mora/i.test(c)) return 'Mora cobrada (socio que pagó la mora)';
+  if(/^Multa pagada/i.test(c)) return 'Multas pagadas en asambleas';
+  if(/^Aporte por desembolso/i.test(c)) return 'Aporte de desgravamen descontado en cada crédito';
+  if(/^Saldo inicial/i.test(c)) return 'Saldo inicial / ajuste de conciliación';
+  return 'Otros ingresos';
+}
+function openFondoDetalle(key, foco){
+  const movs = (DB.fondosMovimientos||[]).filter(m=>m.fondo===key).sort((a,b)=>(b.fecha+b.id).localeCompare(a.fecha+a.id));
+  const ing = movs.filter(m=>m.tipo==='ingreso'), egr = movs.filter(m=>m.tipo==='egreso');
+  const tIng = sumar(ing.map(m=>m.monto)), tEgr = sumar(egr.map(m=>m.monto));
+  const grupos = {}; ing.forEach(m=>{ const o = clasificarOrigenFondo(m); (grupos[o] = grupos[o]||[]).push(m); });
+  const bloquesIng = Object.entries(grupos).map(([o,items])=>`<tr><th colspan="4" style="background:var(--verde-100)">${esc(o)} — total ${fmt(sumar(items.map(m=>m.monto)))}</th></tr>`
+    + items.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td><strong>${esc(fondoMovSocio(m))}</strong></td><td style="font-size:12px">${esc(m.concepto||'')}</td><td>${fmt(m.monto)}</td></tr>`).join('')).join('')
+    || '<tr><td colspan="4" style="color:var(--tinta-suave)">Todavía no hay ingresos registrados</td></tr>';
+  const filasEgr = egr.map(m=>{
+    const socio = (m.socioId && fondoMovSocio(m)!=='—') ? fondoMovSocio(m) : '';
+    return `<tr><td>${fmtDate(m.fecha)}</td><td style="font-size:12.5px"><strong>${esc(m.concepto||'')}</strong></td><td>${esc(socio||m.beneficiario||'—')}${socio&&m.beneficiario?`<br><span style="font-size:11px">${esc(m.beneficiario)}</span>`:''}</td><td>${esc(m.ref||'—')}</td><td>${fmt(m.monto)}</td></tr>`;
+  }).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">Todavía no hay egresos registrados</td></tr>';
+  const egr1 = foco==='egr';
+  showModal(FONDO_NOMBRES[key], `Saldo ${fmt(DB.fondos[key]||0)} = ingresos ${fmt(tIng)} − egresos ${fmt(tEgr)}`, `
+    <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+      <button class="btn btn-sm ${egr1?'btn-ghost':'btn-primary'}" id="fdBtnIng" onclick="fondoDetalleTab('ing')">Ingresos: de dónde proviene el saldo (${fmt(tIng)})</button>
+      <button class="btn btn-sm ${egr1?'btn-primary':'btn-ghost'}" id="fdBtnEgr" onclick="fondoDetalleTab('egr')">Egresos: en qué se gastó (${fmt(tEgr)})</button>
+    </div>
+    <div id="fdIng" style="${egr1?'display:none':''}"><div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>Socio que pagó</th><th>Concepto</th><th>Monto</th></tr></thead><tbody>${bloquesIng}</tbody></table></div></div>
+    <div id="fdEgr" style="${egr1?'':'display:none'}"><div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>En qué se gastó</th><th>Beneficiario</th><th>Comprobante</th><th>Monto</th></tr></thead><tbody>${filasEgr}</tbody></table></div>
+      <div class="modal-actions" style="justify-content:flex-start"><button class="btn btn-danger btn-sm" onclick="closeModal();registrarEgresoFondo('${key}')">− Registrar egreso</button></div></div>
+  `, null, true);
+  document.getElementById('modalInner').style.maxWidth = '820px';
+}
+function fondoDetalleTab(t){
+  const ing = t==='ing';
+  document.getElementById('fdIng').style.display = ing ? '' : 'none';
+  document.getElementById('fdEgr').style.display = ing ? 'none' : '';
+  document.getElementById('fdBtnIng').className = 'btn btn-sm ' + (ing ? 'btn-primary' : 'btn-ghost');
+  document.getElementById('fdBtnEgr').className = 'btn btn-sm ' + (ing ? 'btn-ghost' : 'btn-primary');
+}
+
+/* ================= MORA COBRADA: total y reparto del reglamento (50% / 25% / 25%) ================= */
+function moraCobrosLista(){
+  const out = [];
+  DB.creditos.forEach(c=>(c.historialMora||[]).forEach(h=>{ if(h.tipo==='cobro') out.push({fecha:h.fecha, monto:Number(h.monto)||0, credito:c, socio:socioById(c.solicitanteId)}); }));
+  return out.sort((a,b)=>b.fecha.localeCompare(a.fecha));
+}
+function repartoMora(total){
+  const cap = round2(total*0.5), soc = round2(total*0.25);
+  return { cap, soc, rie: round2(total - cap - soc) };
+}
+function renderMoraCobrada(main){
+  const todos = moraCobrosLista();
+  const actual = String(new Date().getFullYear());
+  const anios = Array.from(new Set(todos.map(x=>x.fecha.slice(0,4)).concat([actual]))).sort().reverse();
+  if(!window._moraAnio) window._moraAnio = actual;
+  const sel = window._moraAnio;
+  const filtra = f => sel==='todos' || enAnio(f, sel);
+  const lista = todos.filter(x=>filtra(x.fecha));
+  const total = sumar(lista.map(x=>x.monto)); const r = repartoMora(total);
+  const condonada = sumar(DB.creditos.flatMap(c=>(c.historialMora||[]).filter(h=>h.tipo==='condonacion' && filtra(h.fecha)).map(h=>h.monto)));
+  const regFondo = k => sumar((DB.fondosMovimientos||[]).filter(m=>m.fondo===k && m.tipo==='ingreso' && /^Distribución de mora/i.test(m.concepto||'') && filtra(m.fecha)).map(m=>m.monto));
+  const porSocio = {}; lista.forEach(x=>{ const n = x.socio?x.socio.nombres:'—'; porSocio[n] = round2((porSocio[n]||0)+x.monto); });
+  const cuadra = (v,esp)=> Math.abs(v-esp) <= 0.011 + 0.006*lista.length;
+  main.innerHTML = `
+    <div class="topbar">
+      <div><h2>Mora cobrada</h2><p class="desc">Total de mora cobrada y cómo se reparte según el reglamento (Art. 15 de Créditos): 50% se capitaliza al cierre del año calendario, 25% al Fondo Social y 25% al Fondo de Gestión de Riesgos.</p></div>
+      <label style="font-size:12.5px;font-weight:600">Año
+        <select style="width:auto;display:inline-block;margin-left:6px" onchange="window._moraAnio=this.value;renderMoraCobrada(document.getElementById('mainContent'))">
+          <option value="todos" ${sel==='todos'?'selected':''}>Todos los años</option>${anios.map(a=>`<option value="${a}" ${a===sel?'selected':''}>${a}</option>`).join('')}
+        </select></label>
+    </div>
+    <div class="stat-card" style="max-width:340px;margin-bottom:14px"><div class="lbl">Total mora cobrada ${sel==='todos'?'(todos los años)':sel}</div><div class="val" style="font-size:30px">${fmt(total)}</div><div class="sub">${lista.length} cobro(s) · Condonado: ${fmt(condonada)} · Pendiente de cobro hoy: ${fmt(carteraMorasAcumuladas())}</div></div>
+    <h3 style="margin:6px 0 10px">Reparto del reglamento</h3>
+    <div class="grid grid-3" style="margin-bottom:10px">
+      <div class="stat-card"><div class="lbl">50% · Para capitalizar</div><div class="val">${fmt(r.cap)}</div><div class="sub">Se suma al capital al cierre del año calendario${sel!=='todos'?' '+sel:''}</div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('social','ing')"><div class="lbl">25% · Fondo Social</div><div class="val">${fmt(r.soc)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('social'))} ${cuadra(regFondo('social'),r.soc)?'✔':'⚠️'} · <strong>ver →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('riesgos','ing')"><div class="lbl">25% · Gestión de Riesgos</div><div class="val">${fmt(r.rie)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('riesgos'))} ${cuadra(regFondo('riesgos'),r.rie)?'✔':'⚠️'} · <strong>ver →</strong></div></div>
+    </div>
+    <p class="hint">El 50% para capitalizar no se guarda en un fondo aparte: ya cuenta dentro del saldo disponible para créditos hasta que la Asamblea lo capitalice.</p>
+    <div class="grid grid-2" style="align-items:start;margin-top:14px">
+      <div class="card"><h4 style="margin:0 0 8px">Cobros de mora (socio que pagó)</h4>
+        ${lista.length?`<div class="table-wrap" style="max-height:420px;overflow:auto"><table><thead><tr><th>Fecha</th><th>Socio</th><th>Crédito</th><th>Cobrado</th><th>50%</th><th>25%</th><th>25%</th></tr></thead><tbody>
+          ${lista.map(x=>{ const q = repartoMora(x.monto); return `<tr><td>${fmtDate(x.fecha)}</td><td><strong>${esc(x.socio?x.socio.nombres:'—')}</strong></td><td>#${x.credito.numero}</td><td>${fmt(x.monto)}</td><td>${fmt(q.cap)}</td><td>${fmt(q.soc)}</td><td>${fmt(q.rie)}</td></tr>`; }).join('')}
+          <tr><td colspan="3"><strong>Total</strong></td><td><strong>${fmt(total)}</strong></td><td><strong>${fmt(r.cap)}</strong></td><td><strong>${fmt(r.soc)}</strong></td><td><strong>${fmt(r.rie)}</strong></td></tr>
+        </tbody></table></div>`:'<p class="empty">Todavía no hay mora cobrada en este período. Se registra en el detalle de cada crédito, con "Registrar cobro de mora".</p>'}
+      </div>
+      <div class="card"><h4 style="margin:0 0 8px">Mora cobrada por socio</h4>
+        ${Object.keys(porSocio).length?`<div class="table-wrap" style="max-height:420px;overflow:auto"><table><thead><tr><th>Socio</th><th>Total cobrado</th></tr></thead><tbody>${Object.entries(porSocio).sort((a,b)=>b[1]-a[1]).map(([n,v])=>`<tr><td>${esc(n)}</td><td>${fmt(v)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="empty">Sin datos.</p>'}
+      </div>
+    </div>`;
+}
+
+/* ================= AHORRO A PLAZO FIJO: de qué socio proviene y costo del interés (3%) ================= */
+function ahorroFijoItems(){
+  const hoy = todayISO();
+  return DB.ahorros.filter(a=>a.tipo==='plazo' && a.estado!=='cerrado').map(a=>{
+    const so = socioById(a.socioId);
+    const plazo = Number(a.plazoMeses)||0;
+    const venc = plazo ? sumarMeses(a.fechaApertura, plazo) : '';
+    const vigente = ahorroPlazoVigente(a);
+    const interesAcred = DB.movAhorros.filter(m=>m.ahorroId===a.id && m.tipo==='interes').reduce((x,m)=>x+Number(m.monto),0);
+    const capital = Math.max(0, round2(a.saldo - interesAcred));
+    const tasa = (Number(a.tasaInteres)||Number(DB.config.tasaAhorro)||0)/100;
+    const dias = Math.max(0, Math.floor((new Date(hoy+'T00:00:00') - new Date(a.fechaApertura+'T00:00:00'))/86400000));
+    const topeDias = venc ? Math.max(0, Math.round((new Date(venc+'T00:00:00') - new Date(a.fechaApertura+'T00:00:00'))/86400000)) : dias;
+    return { a, so, venc, vigente, capital, tasa:tasa*100,
+      interesHoy: round2(capital*tasa*Math.min(dias, topeDias)/365),
+      interesVenc: round2(capital*tasa*plazo/12) };
+  }).sort((x,y)=>String(x.so?x.so.nombres:'').localeCompare(String(y.so?y.so.nombres:''),'es',{sensitivity:'base'}));
+}
+function openAhorroFijoDetalle(){
+  const items = ahorroFijoItems();
+  const tot = sumar(items.map(x=>x.capital));
+  const totVig = sumar(items.filter(x=>x.vigente).map(x=>x.capital));
+  const iHoy = sumar(items.map(x=>x.interesHoy)), iVenc = sumar(items.map(x=>x.interesVenc));
+  showModal('Ahorro a plazo fijo', 'De cuál socio proviene cada depósito, cuánto suma al capital disponible para créditos y cuánto se pagaría de interés (3% anual, Art. 5 de Ahorro).', `
+    <div class="grid grid-2" style="margin-bottom:10px">
+      <div class="stat-card"><div class="lbl">Total depositado a plazo fijo</div><div class="val" style="font-size:22px">${fmt(tot)}</div><div class="sub">${items.length} depósito(s)</div></div>
+      <div class="stat-card"><div class="lbl">Suma al capital para créditos</div><div class="val" style="font-size:22px">${fmt(DB.config.saldoIncluyePlazoFijo!=='no'?totVig:0)}</div><div class="sub">Solo los depósitos vigentes${DB.config.saldoIncluyePlazoFijo==='no'?' (desactivado en Configuración)':''}</div></div>
+      <div class="stat-card warn"><div class="lbl">Egreso por interés generado a hoy</div><div class="val" style="font-size:22px">${fmt(iHoy)}</div><div class="sub">Lo que ya se ganaron los depositantes</div></div>
+      <div class="stat-card warn"><div class="lbl">Egreso por interés al vencimiento</div><div class="val" style="font-size:22px">${fmt(iVenc)}</div><div class="sub">Total a pagar al cumplirse los plazos</div></div>
+    </div>
+    <div class="table-wrap" style="max-height:44vh;overflow:auto"><table><thead><tr><th>Socio</th><th>Apertura</th><th>Vence</th><th>Depositado</th><th>¿Suma a créditos?</th><th>Interés a hoy</th><th>Interés al vencer</th></tr></thead><tbody>
+      ${items.map(x=>`<tr><td><strong>${esc(x.so?x.so.nombres:'—')}</strong></td><td>${fmtDate(x.a.fechaApertura)}</td><td>${x.venc?fmtDate(x.venc):'—'}</td><td>${fmt(x.capital)}</td>
+        <td>${x.vigente?'<span class="badge ok">Sí, vigente</span>':'<span class="badge bad">Vencido: ya no cuenta</span>'}</td><td>${fmt(x.interesHoy)}</td><td>${fmt(x.interesVenc)}</td></tr>`).join('') || '<tr><td colspan="7" style="color:var(--tinta-suave)">Todavía no hay depósitos a plazo fijo. Se crean en la pestaña "Ahorros".</td></tr>'}
+      ${items.length?`<tr><td colspan="3"><strong>Total</strong></td><td><strong>${fmt(tot)}</strong></td><td></td><td><strong>${fmt(iHoy)}</strong></td><td><strong>${fmt(iVenc)}</strong></td></tr>`:''}
+    </tbody></table></div>
+    <p class="hint">Interés estimado: depósito × 3% anual × tiempo. Mientras el depósito está vigente suma al saldo disponible para créditos; al cumplirse el plazo deja de contarse porque el socio puede retirarlo.</p>
+  `, null, true);
+  document.getElementById('modalInner').style.maxWidth = '860px';
+}
+
+/* ================= ALARMA: el balance económico debe cuadrar ================= */
+function revisarBalance(){
+  const checks = [];
+  const tol = 0.011;
+  const movs = DB.fondosMovimientos||[];
+  Object.keys(FONDO_NOMBRES).forEach(k=>{
+    const neto = round2(movs.filter(m=>m.fondo===k).reduce((a,m)=>a+(m.tipo==='egreso'?-m.monto:m.monto),0));
+    const saldo = round2(DB.fondos[k]||0);
+    checks.push({id:'fondo_'+k, titulo:`${FONDO_NOMBRES[k]}: el saldo debe ser igual a ingresos − egresos`, esperado:neto, actual:saldo, ok:Math.abs(saldo-neto)<tol, conciliar:k});
+  });
+  const aportes = round2(DB.creditos.reduce((a,c)=>a+(Number(c.aporteDesgravamen)||0),0));
+  const egrDesg = round2(movs.filter(m=>m.fondo==='desgravamen' && m.tipo==='egreso' && !/^(Reversi|Saldo inicial)/i.test(m.concepto||'')).reduce((a,m)=>a+m.monto,0));
+  checks.push({id:'desgravamen', titulo:'Fondo de Desgravamen: debe igualar los aportes descontados en los créditos menos lo gastado', esperado:round2(aportes-egrDesg), actual:round2(DB.fondos.desgravamen||0), ok:Math.abs((aportes-egrDesg)-(DB.fondos.desgravamen||0))<tol});
+  const cobros = moraCobrosLista(); const moraTot = sumar(cobros.map(x=>x.monto));
+  const ledg = k => sumar(movs.filter(m=>m.fondo===k && m.tipo==='ingreso' && /^Distribución de mora/i.test(m.concepto||'')).map(m=>m.monto));
+  const tolM = tol + 0.006*cobros.length;
+  const ok25 = Math.abs(ledg('social') - moraTot*0.25) <= tolM && Math.abs(ledg('riesgos') - moraTot*0.25) <= tolM;
+  checks.push({id:'mora', titulo:'Reparto de la mora: 25% al Fondo Social y 25% al de Gestión de Riesgos', esperado:round2(moraTot*0.25), actual:`Social ${fmt(ledg('social'))} · Riesgos ${fmt(ledg('riesgos'))}`, ok:ok25});
+  const malAhorro = DB.ahorros.filter(a=>{ const ms = DB.movAhorros.filter(m=>m.ahorroId===a.id); if(!ms.length) return false;
+    const net = ms.reduce((x,m)=>x+(m.tipo==='retiro'?-Number(m.monto):Number(m.monto)),0); return Math.abs(a.saldo-net)>tol; });
+  checks.push({id:'ahorros', titulo:'Cuentas de ahorro: el saldo debe igualar los movimientos', esperado:'Saldo = depósitos − retiros + intereses', actual: malAhorro.length ? `${malAhorro.length} cuenta(s) con diferencia: ${malAhorro.map(a=>{const so=socioById(a.socioId); return so?so.nombres:'—';}).join(', ')}` : 'Todas cuadran', ok:malAhorro.length===0});
+  const malCred = DB.creditos.filter(c=>!c.historico && c.tabla && c.tabla.length && ['desembolsado','cancelado'].includes(c.estado)).filter(c=>{
+    const pagos = (c.pagosRegistrados||[]).reduce((a,p)=>a+(Number(p.capital)||0)+(Number(p.interes)||0),0);
+    return Math.abs(pagos - totalPagadoCredito(c)) > 0.05; });
+  checks.push({id:'creditos', titulo:'Créditos: lo cobrado debe igualar las cuotas y abonos registrados', esperado:'Pagos registrados = cuotas pagadas + abonos', actual: malCred.length ? `${malCred.length} crédito(s) con diferencia: ${malCred.map(c=>'#'+c.numero).join(', ')}` : 'Todos cuadran', ok:malCred.length===0});
+  const saldo = calcularSaldoDisponible().total;
+  checks.push({id:'saldo', titulo:'Saldo disponible para créditos: no puede ser negativo', esperado:'Mayor o igual a 0', actual:saldo, ok:saldo >= -0.005});
+  const q = cuadreCapitalTotal();
+  checks.push({id:'capital', titulo:'Capital total = créditos en movimiento + saldo disponible (con sus ajustes)', esperado:q.capTotal, actual:q.calculado, ok:Math.abs(q.diferencia)<tol});
+  return { checks, fallos: checks.filter(c=>!c.ok) };
+}
+function actualizarAlarmaBalance(){
+  let r; try{ r = revisarBalance(); }catch(e){ return; }
+  window._alarma = r;
+  const on = r.fallos.length>0;
+  const ban = document.getElementById('alarmaBanner');
+  if(ban){ ban.style.display = on ? 'block' : 'none'; ban.textContent = `🚨 ALARMA: el balance económico NO cuadra (${r.fallos.length} revisión(es) con diferencia) — toque aquí para ver el detalle`; }
+  const box = document.getElementById('alarmaBox');
+  if(box){ box.className = on ? 'alarma-on' : ''; box.textContent = on ? `🚨 Balance NO cuadra (${r.fallos.length})` : '✅ Balance cuadrado'; box.style.background = on ? '#B5473A' : 'rgba(255,255,255,.08)'; }
+  const mob = document.getElementById('alarmaMobile'); if(mob) mob.style.display = on ? 'inline-block' : 'none';
+}
+function openAlarmaBalance(){
+  const r = window._alarma || revisarBalance();
+  const val = v => typeof v==='number' ? fmt(v) : esc(String(v));
+  showModal(r.fallos.length ? '🚨 El balance no cuadra' : '✅ El balance cuadra', 'Revisión automática de las cuentas de la caja. La alarma se apaga sola cuando todas las revisiones cuadran.', `
+    <div class="table-wrap"><table><thead><tr><th></th><th>Revisión</th><th>Debería ser</th><th>Está en</th><th></th></tr></thead><tbody>
+      ${r.checks.map(c=>`<tr style="${c.ok?'':'background:#FBE9E5'}"><td>${c.ok?'✔':'✖'}</td><td style="font-size:12.5px">${esc(c.titulo)}</td><td style="font-size:12.5px">${val(c.esperado)}</td><td style="font-size:12.5px"><strong>${val(c.actual)}</strong></td>
+        <td>${(!c.ok && c.conciliar)?`<button class="btn btn-sm btn-gold" onclick="conciliarFondo('${c.conciliar}')">Conciliar</button>`:''}</td></tr>`).join('')}
+    </tbody></table></div>
+    <p class="hint" style="margin-top:10px">"Conciliar" deja registrada la diferencia de un fondo como "saldo inicial / ajuste" para que el detalle del fondo coincida con su saldo. Úselo solo si la diferencia viene de datos anteriores; si no, revise el movimiento que falta.</p>
+  `, null, true);
+  document.getElementById('modalInner').style.maxWidth = '860px';
+}
+function conciliarFondo(k){
+  const movs = (DB.fondosMovimientos||[]).filter(m=>m.fondo===k);
+  const neto = round2(movs.reduce((a,m)=>a+(m.tipo==='egreso'?-m.monto:m.monto),0));
+  const dif = round2((DB.fondos[k]||0) - neto);
+  if(Math.abs(dif) < 0.005){ toast('Este fondo ya cuadra'); return; }
+  if(!confirm(`El saldo del ${FONDO_NOMBRES[k]} (${fmt(DB.fondos[k]||0)}) difiere en ${fmt(Math.abs(dif))} de sus movimientos. ¿Registrar esa diferencia como saldo inicial / ajuste?`)) return;
+  DB.fondosMovimientos.push({id:uid('fm'), fondo:k, tipo: dif>0?'ingreso':'egreso', monto:Math.abs(dif), concepto:'Saldo inicial / ajuste de conciliación', fecha:todayISO(), socioId:null});
+  saveDB(); toast('Fondo conciliado'); closeModal(); actualizarAlarmaBalance(); openAlarmaBalance();
+}
+
 /* ================= DOCUMENTOS (índice) ================= */
 function renderDocumentos(main){
   main.innerHTML = `
@@ -2876,7 +3243,7 @@ function genCertificadoAporte(socioId){
     <p>Se certifica que <strong>${esc(s.nombres)}</strong>, socio(a) de la caja desde el ${fmtDate(s.fechaIngreso)}, mantiene un aporte de capital acumulado de:</p>
     <p style="text-align:center;font-size:22px;font-family:var(--font-disp);margin:16px 0">${fmt(total)}</p>
     <table><thead><tr><th>Fecha</th><th>Tipo</th><th>Monto</th></tr></thead><tbody>
-    ${(s.aportes||[]).map(a=>`<tr><td>${fmtDate(a.fecha)}</td><td>${esc(a.tipo)}</td><td>${fmt(a.monto)}</td></tr>`).join('') || '<tr><td colspan="3">Sin aportes registrados</td></tr>'}
+    ${(s.aportes||[]).map(a=>`<tr><td>${fmtDate(a.fecha)}</td><td>${esc((a.rubro?a.rubro+' · ':'')+a.tipo)}</td><td>${fmt(a.monto)}</td></tr>`).join('') || '<tr><td colspan="3">Sin aportes registrados</td></tr>'}
     </tbody></table>
     <p style="margin-top:14px;font-size:12px;color:#555">Este certificado es el unico documento probatorio de los aportes realizados, segun el Art. 4 del Reglamento de Aportes de Capital. No es transferible sin autorizacion de la Asamblea.</p>
     <div class="doc-signs"><div>${esc(DB.config.nombreTesorero||'')}<br>Tesorero/a</div><div>${esc(DB.config.nombreGerente||'')}<br>Gerente</div></div>
@@ -3598,7 +3965,7 @@ if('serviceWorker' in navigator){
 }
 function arrancarApp(){
   render();
-  setInterval(()=>refrescarBalanceSiVisible(), 60000);
+  setInterval(()=>{ refrescarBalanceSiVisible(); actualizarAlarmaBalance(); }, 60000);
   updateConnStatus();
   verificarRecordatorioRespaldo();
   if(navigator.onLine) traerActualizacionesGoogleSheets(false);
