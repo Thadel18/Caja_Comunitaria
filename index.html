@@ -218,6 +218,8 @@ textarea{resize:vertical;min-height:70px}
 .helptext{font-size:12.5px;color:var(--tinta-suave);background:var(--verde-100);border-radius:10px;padding:10px 13px;margin-bottom:16px}
 @keyframes parpadeo{0%,100%{opacity:1}50%{opacity:.35}}
 .alarma-on{animation:parpadeo 1s infinite}
+body.solo-lectura .btn-danger, body.solo-lectura .solo-editor{display:none !important}
+#lecturaBanner{background:#3B7EA1;color:#fff;padding:9px 14px;text-align:center;font-size:13px;font-weight:700}
 </style>
 </head>
 <body>
@@ -255,6 +257,7 @@ textarea{resize:vertical;min-height:70px}
     <div style="padding:0 10px 6px">
       <button id="syncNowBtn" class="btn btn-gold" style="width:100%;justify-content:center" onclick="sincronizarInteligente()">🔄 Sincronizar</button>
     </div>
+    <div style="padding:0 10px 6px" id="sesionBox"></div>
     <div class="status-box" id="statusBox">
       <span class="dot on" id="connDot"></span><span id="connTxt">Conectado</span><br>
       <span id="lastSaveTxt" style="opacity:.8">Datos guardados en este dispositivo</span>
@@ -293,6 +296,7 @@ const CFG_DEFAULT = {
   aporteMaximo: 100,
   tasaSocio: 12,       // % anual
   tasaNoSocio: 15,     // % anual
+  tasaEstudiantil: 8,  // % anual (crédito estudiantil, sin mora)
   montoMin: 100,
   montoMaxSocio: 1000,
   montoMaxNoSocio: 500,
@@ -331,6 +335,11 @@ function fmt(n){ return 'US$ ' + (Number(n)||0).toLocaleString('es-EC',{minimumF
 function fmtDate(d){ if(!d) return '—'; const dt=new Date(d+'T00:00:00'); return dt.toLocaleDateString('es-EC',{day:'2-digit',month:'2-digit',year:'numeric'}); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
+/* ---------- Sesión y permisos (editor / solo lectura) ---------- */
+let SESION = { usuario:null, rol:'editor' };
+function puedeEditar(){ return SESION.rol!=='lector'; }
+const MAX_EDITORES = 3;
+
 /* ---------- Estado global ---------- */
 let DB = loadDB();
 let currentTab = 'dashboard';
@@ -359,6 +368,8 @@ function loadDB(){
       parsed.capitalComunitario = normalizarCapitalComunitario(parsed.capitalComunitario);
       parsed.waLog = Array.isArray(parsed.waLog) ? parsed.waLog : [];
       parsed.asambleas = Array.isArray(parsed.asambleas) ? parsed.asambleas : [];
+      parsed.usuarios = Array.isArray(parsed.usuarios) ? parsed.usuarios : [];
+      parsed.capitalizacionesMora = Array.isArray(parsed.capitalizacionesMora) ? parsed.capitalizacionesMora : [];
       parsed.socios.sort(cmpSocios);
       parsed.ultimaModificacion = parsed.ultimaModificacion || new Date().toISOString();
       return parsed;
@@ -366,7 +377,13 @@ function loadDB(){
   }catch(e){ console.error('Error cargando datos', e); }
   return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), waLog: [], asambleas: [], config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
 }
+function revertirPorLectura(){
+  DB = loadDB();
+  toast('👁️ Modo solo lectura: no se guardó ningún cambio','err');
+  setTimeout(()=>{ try{ closeModal(); }catch(e){} try{ render(); }catch(e){} }, 0);
+}
 function saveDB(sinMarcarModificacion){
+  if(!sinMarcarModificacion && !puedeEditar()){ revertirPorLectura(); return; }
   if(Array.isArray(DB.socios)) DB.socios.sort(cmpSocios);
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
   localStorage.setItem(DB_KEY, JSON.stringify(DB));
@@ -479,6 +496,7 @@ function diasMora(fechaVencISO){
 }
 // Mora "base" antes de condonaciones o cobros manuales — depende del modo elegido para el crédito.
 function moraBaseCredito(cred){
+  if(cred.destino==='estudiantil') return 0; // el crédito estudiantil no genera mora
   const tabla = cred.tabla||[];
   if(!tabla.length) return 0;
   if(cred.modoMora === 'alFinalPlazo'){
@@ -498,6 +516,7 @@ function moraCuota(cuota){
   return round2(dias * DB.config.moraDiaria);
 }
 function creditoEnMora(cred){
+  if(cred.destino==='estudiantil') return false; // sin mora para estudiantes
   if(cred.modoMora === 'alFinalPlazo'){
     const tabla = cred.tabla||[]; const ultima = tabla[tabla.length-1];
     return !!ultima && !ultima.pagado && diasMora(ultima.fechaVenc)>0 && (cred.tabla||[]).some(c=>!c.pagado);
@@ -515,14 +534,19 @@ function saldoCredito(cred){
 const MODALIDADES = {
   frances: 'Cuotas mensuales — sistema francés',
   unica: 'Una sola cuota al vencer el plazo — interés simple',
-  gracia: 'Con periodo de gracia y luego cuotas mensuales — sistema francés'
+  gracia: 'Con periodo de gracia y luego cuotas mensuales — sistema francés',
+  alTrabajar: 'Estudiantil: un solo pago cuando el estudiante ya esté trabajando — interés simple'
 };
+const DESTINOS = { productivo:'Actividad productiva', consumo:'Consumo', estudiantil:'Estudiantil' };
+function textoDestino(c){ return DESTINOS[c && c.destino] || 'Consumo'; }
+function esEstudiantil(c){ return !!c && c.destino==='estudiantil'; }
 function sumarMeses(fechaISO, meses){ const d = new Date(fechaISO+'T00:00:00'); d.setMonth(d.getMonth()+meses); return d.toISOString().slice(0,10); }
 function mesesTotalesCredito(c){
   const m = Number(c.plazoMeses)||0;
   return (c.modalidad==='gracia') ? m + (Number(c.mesesGracia)||0) : m;
 }
 function textoModalidad(c){
+  if(c.modalidad==='alTrabajar') return `Un solo pago cuando el estudiante ya esté trabajando (fecha estimada: ${c.plazoMeses} meses desde el desembolso), interés simple del ${c.tasaInteres}% anual, sin mora`;
   if(c.modalidad==='unica') return `Una sola cuota al vencer el plazo (${c.plazoMeses} meses), interés simple del ${c.tasaInteres}% anual`;
   if(c.modalidad==='gracia'){
     const g = Number(c.mesesGracia)||0;
@@ -534,7 +558,7 @@ function generarTablaCredito(c, fechaInicio){
   const monto = Number(c.monto)||0, tasa = Number(c.tasaInteres)||0, plazo = Number(c.plazoMeses)||0;
   const mod = c.modalidad || 'frances';
   const fila = (n, venc, cuota, capital, interes, saldo)=>({numero:n, fechaVenc:venc, cuota:round2(cuota), capital:round2(capital), interes:round2(interes), saldo:round2(Math.max(0,saldo)), pagado:false, fechaPago:null, moraPagada:0});
-  if(mod==='unica'){
+  if(mod==='unica' || mod==='alTrabajar'){
     const interes = monto*(tasa/100)*(plazo/12);
     return [ fila(1, sumarMeses(fechaInicio, plazo), monto+interes, monto, interes, 0) ];
   }
@@ -565,7 +589,7 @@ function modalidadCamposHTML(c){
   const mod = c.modalidad || 'frances';
   return `<div class="field"><label>Forma de pago solicitada por el cliente</label>
     <select name="modalidad" onchange="modalidadCambio(this.form)">
-      ${Object.entries(MODALIDADES).map(([k,v])=>`<option value="${k}" ${mod===k?'selected':''}>${v}</option>`).join('')}
+      ${Object.entries(MODALIDADES).map(([k,v])=>`<option value="${k}" ${mod===k?'selected':''} ${(k==='alTrabajar' && c.destino!=='estudiantil')?'hidden disabled':''}>${v}</option>`).join('')}
     </select><div class="hint" id="modalidadHint"></div></div>
   <div class="grid grid-2" id="graciaWrap" style="${mod==='gracia'?'':'display:none'}">
     <div class="field"><label>Meses de gracia</label><input type="number" min="1" max="24" name="mesesGracia" value="${c.mesesGracia||3}"></div>
@@ -591,13 +615,15 @@ function credPreview(form){
   if(hint) hint.textContent = {
     frances: 'El socio paga una cuota mensual igual (capital + interés).',
     unica: 'El socio paga todo (capital + interés simple) en una sola cuota al cumplirse el plazo.',
+    alTrabajar: 'El estudiante paga todo (capital + interés simple) en un solo pago cuando ya esté trabajando. El plazo es la fecha estimada. No genera mora.',
     gracia: 'Durante los meses de gracia no hay cuotas de capital; luego paga cuotas mensuales iguales (sistema francés) por los meses del plazo.'
   }[c.modalidad];
   if(!(c.monto>0 && c.plazoMeses>0)){ box.textContent = 'Complete el monto y el plazo para ver el cálculo.'; return; }
   const t = generarTablaCredito(c, todayISO());
   const total = round2(t.reduce((a,x)=>a+x.cuota,0)); const interes = round2(total - c.monto);
   let txt;
-  if(c.modalidad==='unica') txt = `Pago único de <strong>${fmt(t[0].cuota)}</strong> el ${fmtDate(t[0].fechaVenc)} si se entrega hoy (capital ${fmt(c.monto)} + interés simple ${fmt(interes)}).`;
+  if(c.modalidad==='alTrabajar') txt = `Pago único de <strong>${fmt(t[0].cuota)}</strong> cuando el estudiante ya esté trabajando (fecha estimada ${fmtDate(t[0].fechaVenc)}, a ${c.plazoMeses} meses). Capital ${fmt(c.monto)} + interés simple ${fmt(interes)}. Sin mora.`;
+  else if(c.modalidad==='unica') txt = `Pago único de <strong>${fmt(t[0].cuota)}</strong> el ${fmtDate(t[0].fechaVenc)} si se entrega hoy (capital ${fmt(c.monto)} + interés simple ${fmt(interes)}).`;
   else if(c.modalidad==='gracia'){
     const g = c.mesesGracia;
     txt = c.tratoGracia==='soloInteres'
@@ -861,9 +887,9 @@ function renderDashboard(main){
     <div class="grid grid-4" style="margin-bottom:18px">
       <div class="stat-card"><div class="lbl">${semaforoDot('verde')}Cartera vigente (al día)</div><div class="val">${fmt(vigente)}</div><div class="sub">${nVerde+nAmarillo} crédito(s) al día</div></div>
       <div class="stat-card ${vencida>0?'warn':''}"><div class="lbl">${semaforoDot('rojo')}Cartera vencida</div><div class="val">${fmt(vencida)}</div><div class="sub">${nRojo} crédito(s) con atraso</div></div>
-      <div class="stat-card ${morasAcum>0?'warn':''}"><div class="lbl">Cartera de moras</div><div class="val">${fmt(morasAcum)}</div><div class="sub">Interés moratorio pendiente de cobro</div></div>
-      <div class="stat-card">
-        <div class="lbl">Cartera de interés</div>
+      <div class="stat-card ${morasAcum>0?'warn':''}" style="cursor:pointer" onclick="openRecuperacionDetalle('mora')" title="Ver quién pagó mora"><div class="lbl">Cartera de moras</div><div class="val">${fmt(morasAcum)}</div><div class="sub">Pendiente de cobro · <strong>ver quién pagó →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openRecuperacionDetalle('interes')" title="Ver quién pagó interés">
+        <div class="lbl">Cartera de interés · <strong>ver quién pagó →</strong></div>
         <div style="display:flex;gap:14px;margin-top:6px">
           <div><div style="font-size:10px;color:var(--tinta-suave);text-transform:uppercase">Cobrado</div><div style="font-family:var(--font-disp);font-size:16px;color:var(--verde-900)">${fmt(interesCobrado)}</div></div>
           <div><div style="font-size:10px;color:var(--tinta-suave);text-transform:uppercase">Por cobrar</div><div style="font-family:var(--font-disp);font-size:16px;color:var(--verde-900)">${fmt(interesPorCobrar)}</div></div>
@@ -875,6 +901,13 @@ function renderDashboard(main){
       <div class="stat-card"><div class="lbl">${semaforoDot('verde')}Créditos al día</div><div class="val">${nVerde}</div><div class="sub">Próxima cuota a más de 5 días</div></div>
       <div class="stat-card ${nAmarillo>0?'warn':''}"><div class="lbl">${semaforoDot('amarillo')}Por vencer (≤5 días)</div><div class="val">${nAmarillo}</div><div class="sub">Cuota próxima a vencer</div></div>
       <div class="stat-card ${nRojo>0?'warn':''}"><div class="lbl">${semaforoDot('rojo')}Vencidos / en mora</div><div class="val">${nRojo}</div><div class="sub">Con cuota(s) atrasada(s)</div></div>
+    </div>
+
+    <h3 style="margin:0 0 10px">Recuperación de créditos <span style="font-size:12px;font-weight:500;color:var(--tinta-suave)">— toque cada cuadro para ver qué socios pagaron</span></h3>
+    <div class="grid grid-3" style="margin-bottom:18px">
+      <div class="stat-card" style="cursor:pointer" onclick="openRecuperacionDetalle('capital')"><div class="lbl">Capital recuperado</div><div class="val">${fmt(totalRecuperado('capital'))}</div><div class="sub">Capital devuelto por los socios · <strong>ver detalle →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openRecuperacionDetalle('interes')"><div class="lbl">Interés cobrado</div><div class="val">${fmt(totalRecuperado('interes'))}</div><div class="sub">Quiénes pagaron interés · <strong>ver detalle →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openRecuperacionDetalle('mora')"><div class="lbl">Mora cobrada</div><div class="val">${fmt(totalRecuperado('mora'))}</div><div class="sub">Quiénes pagaron mora · <strong>ver detalle →</strong></div></div>
     </div>
 
     <h3 style="margin:0 0 10px">Fondos</h3>
@@ -911,6 +944,44 @@ function renderDashboard(main){
       </div>
     </div>
   `;
+}
+/* ---- Detalle de lo recuperado: capital, interés y mora, y qué socio pagó ---- */
+const REC_INFO = { capital:{t:'Capital recuperado', d:'Capital de los créditos que los socios ya devolvieron'}, interes:{t:'Interés cobrado', d:'Socios que han pagado interés de sus créditos'}, mora:{t:'Mora cobrada', d:'Socios que han pagado mora'} };
+function recuperacionItems(tipo){
+  const out = [];
+  if(tipo==='mora'){
+    DB.creditos.forEach(c=>(c.historialMora||[]).forEach(h=>{ if(h.tipo==='cobro') out.push({fecha:h.fecha, socioId:c.solicitanteId, num:c.numero, monto:Number(h.monto)||0}); }));
+  } else {
+    DB.creditos.forEach(c=>(c.pagosRegistrados||[]).forEach(p=>{ const v = Number(tipo==='capital'?p.capital:p.interes)||0; if(v>0) out.push({fecha:p.fecha, socioId:c.solicitanteId, num:c.numero, monto:v}); }));
+  }
+  return out.sort((a,b)=>String(b.fecha).localeCompare(String(a.fecha)));
+}
+function totalRecuperado(tipo){ return sumar(recuperacionItems(tipo).map(x=>x.monto)); }
+function openRecuperacionDetalle(tipo, anio){
+  const info = REC_INFO[tipo]; if(!info) return;
+  const todos = recuperacionItems(tipo);
+  const anios = Array.from(new Set(todos.map(x=>String(x.fecha).slice(0,4)))).sort().reverse();
+  const sel = anio || 'todos';
+  const lista = sel==='todos' ? todos : todos.filter(x=>String(x.fecha).slice(0,4)===sel);
+  const porSocio = {};
+  lista.forEach(x=>{ const so = socioById(x.socioId); const n = so?so.nombres:'—'; const o = porSocio[n]||(porSocio[n]={total:0,n:0}); o.total = round2(o.total+x.monto); o.n++; });
+  const total = sumar(lista.map(x=>x.monto));
+  showModal(info.t, info.d, `
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+      <div class="stat-card" style="min-width:200px"><div class="lbl">Total ${sel==='todos'?'(todos los años)':sel}</div><div class="val" style="font-size:24px">${fmt(total)}</div><div class="sub">${Object.keys(porSocio).length} socio(s) · ${lista.length} pago(s)</div></div>
+      <label style="font-size:12.5px;font-weight:600">Año <select style="width:auto;display:inline-block;margin-left:6px" onchange="openRecuperacionDetalle('${tipo}', this.value)">
+        <option value="todos" ${sel==='todos'?'selected':''}>Todos</option>${anios.map(a=>`<option value="${a}" ${a===sel?'selected':''}>${a}</option>`).join('')}</select></label>
+    </div>
+    <h4 style="margin:0 0 6px">Quién pagó</h4>
+    <div class="table-wrap" style="max-height:24vh;overflow:auto;margin-bottom:12px"><table><thead><tr><th>Socio</th><th>Pagos</th><th>Total</th></tr></thead><tbody>
+      ${Object.entries(porSocio).sort((a,b)=>b[1].total-a[1].total).map(([n,o])=>`<tr><td><strong>${esc(n)}</strong></td><td>${o.n}</td><td>${fmt(o.total)}</td></tr>`).join('') || '<tr><td colspan="3" style="color:var(--tinta-suave)">Todavía no hay pagos registrados</td></tr>'}
+    </tbody></table></div>
+    <h4 style="margin:0 0 6px">Detalle de pagos</h4>
+    <div class="table-wrap" style="max-height:26vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>Socio</th><th>Crédito</th><th>Valor</th></tr></thead><tbody>
+      ${lista.map(x=>{ const so = socioById(x.socioId); return `<tr><td>${fmtDate(x.fecha)}</td><td>${esc(so?so.nombres:'—')}</td><td>#${x.num}</td><td>${fmt(x.monto)}</td></tr>`; }).join('') || '<tr><td colspan="4" style="color:var(--tinta-suave)">Sin pagos</td></tr>'}
+    </tbody></table></div>
+  `, null, true);
+  document.getElementById('modalInner').style.maxWidth = '760px';
 }
 function renderListaSolicitudes(list){
   if(!list.length) return `<p class="empty">✅ No hay solicitudes pendientes de aprobación.</p>`;
@@ -1202,9 +1273,57 @@ function eliminarTipoComunitario(tipoId){
 }
 
 /* ---------- SALDO disponible para créditos ---------- */
+function moraCobradaTotal(){
+  return DB.creditos.reduce((a,c)=>a+(c.historialMora||[]).filter(h=>h.tipo==='cobro').reduce((x,h)=>x+Number(h.monto),0),0);
+}
+// Capitalizaciones de mora autorizadas manualmente (solo cuentan si su aporte sigue existiendo en el capital comunitario).
+function capitalizacionesMoraVigentes(){
+  return (DB.capitalizacionesMora||[]).filter(r=>{
+    const t = (DB.capitalComunitario||[]).find(x=>x.id===r.tipoId);
+    return t && (t.aportes||[]).some(a=>a.id===r.aporteId);
+  });
+}
+function moraCapitalizada(){ return round2(capitalizacionesMoraVigentes().reduce((a,r)=>a+(Number(r.monto)||0),0)); }
+// 50% de la mora cobrada que todavía NO se ha capitalizado (sigue disponible para créditos hasta que se autorice).
 function moraCobradaParaFondoCredito(){
-  const total = DB.creditos.reduce((a,c)=>a+(c.historialMora||[]).filter(h=>h.tipo==='cobro').reduce((x,h)=>x+Number(h.monto),0),0);
-  return round2(total*0.5); // Art. 15: 50% de la mora se reinvierte en el fondo de crédito
+  return round2(Math.max(0, round2(moraCobradaTotal()*0.5) - moraCapitalizada())); // Art. 15: 50% de la mora
+}
+function openCapitalizarMora(){
+  const pend = moraCobradaParaFondoCredito();
+  if(pend < 0.01){ toast('No hay mora pendiente de capitalizar','err'); return; }
+  showModal('Autorizar capitalización de mora', `Pasa el 50% de la mora cobrada al capital social comunitario. Disponible para capitalizar: ${fmt(pend)}. Se hace solo con la autorización de la Asamblea, normalmente al cierre del año.`, `
+    <form id="capMoraForm">
+      <div class="grid grid-2">
+        <div class="field"><label>Fecha *</label><input type="date" name="fecha" required value="${todayISO()}"></div>
+        <div class="field"><label>Monto a capitalizar (US$) *</label><input type="number" step="0.01" min="0.01" max="${pend}" name="monto" required value="${pend}"></div>
+      </div>
+      <div class="field"><label>Autorizado por *</label><input name="autoriza" required placeholder="Ej: Asamblea general / nombre del gerente"></div>
+      <div class="field"><label>N° de acta o resolución</label><input name="ref"></div>
+      <label style="font-size:13px;display:block;margin-top:6px"><input type="checkbox" name="conf" required style="width:auto;display:inline-block;margin-right:6px">Confirmo que esta capitalización fue autorizada</label>
+    </form>`, ()=>{
+    const d = Object.fromEntries(new FormData(document.getElementById('capMoraForm')).entries());
+    const monto = round2(Number(d.monto));
+    if(!monto || monto<=0 || monto>pend+0.005){ toast(`El monto debe estar entre 0,01 y ${fmt(pend)}`,'err'); return false; }
+    if(!(d.autoriza||'').trim()){ toast('Indique quién autorizó','err'); return false; }
+    if(!d.conf){ toast('Marque la confirmación','err'); return false; }
+    DB.capitalComunitario = DB.capitalComunitario||[];
+    let t = DB.capitalComunitario.find(x=>x.id==='cc_capitalizacion_mora');
+    if(!t){ t = {id:'cc_capitalizacion_mora', nombre:'CAPITALIZACIÓN DE MORAS', aportes:[], incluirEnSaldo:true}; DB.capitalComunitario.push(t); }
+    const anio = (d.fecha||todayISO()).slice(0,4);
+    const apId = uid('apc');
+    t.aportes.push({id:apId, fecha:d.fecha, monto, concepto:`Capitalización de mora ${anio} — autorizado por ${d.autoriza.trim()}${(d.ref||'').trim()?' ('+d.ref.trim()+')':''}`});
+    DB.capitalizacionesMora = DB.capitalizacionesMora||[];
+    DB.capitalizacionesMora.push({id:uid('cm'), fecha:d.fecha, anio, monto, autorizadoPor:d.autoriza.trim(), ref:(d.ref||'').trim(), aporteId:apId, tipoId:t.id});
+    saveDB(); toast('Capitalización registrada: pasó al capital comunitario'); render(); return true;
+  });
+}
+function anularCapitalizacionMora(id){
+  const r = (DB.capitalizacionesMora||[]).find(x=>x.id===id); if(!r) return;
+  if(!confirm(`¿Anular la capitalización de ${fmt(r.monto)} del ${fmtDate(r.fecha)}? El valor volverá a quedar pendiente de capitalizar.`)) return;
+  const t = (DB.capitalComunitario||[]).find(x=>x.id===r.tipoId);
+  if(t) t.aportes = (t.aportes||[]).filter(a=>a.id!==r.aporteId);
+  DB.capitalizacionesMora = DB.capitalizacionesMora.filter(x=>x.id!==id);
+  saveDB(); toast('Capitalización anulada'); render();
 }
 function capitalPrestadoPendiente(){
   return round2(DB.creditos.filter(c=>c.estado==='desembolsado').reduce((a,c)=>a+Math.max(0, c.monto - capitalPagadoCredito(c)),0));
@@ -1598,7 +1717,7 @@ function openCreditoForm(){
       <div class="field"><label>Solicitante *</label><select name="solicitanteId" required onchange="actualizaLimitesCredito(this)">${DB.socios.map(s=>`<option value="${s.id}" data-comunidad="${s.esComunidad}">${esc(s.nombres)} ${s.esComunidad?'(socio)':'(cliente)'}</option>`).join('')}</select></div>
       <div class="grid grid-2">
         <div class="field"><label>Fecha de solicitud *</label><input type="date" name="fechaSolicitud" required value="${todayISO()}"></div>
-        <div class="field"><label>Destino</label><select name="destino"><option value="productivo">Actividad productiva</option><option value="consumo">Consumo</option></select></div>
+        <div class="field"><label>Destino</label><select name="destino" onchange="destinoCambio(this.form)"><option value="productivo">Actividad productiva</option><option value="consumo">Consumo</option><option value="estudiantil">Estudiantil (tasa ${DB.config.tasaEstudiantil!=null?DB.config.tasaEstudiantil:8}%, sin mora)</option></select></div>
         <div class="field"><label>Monto solicitado (US$) *</label><input type="number" step="1" min="${DB.config.montoMin}" name="monto" id="credMontoInput" required></div>
         <div class="field"><label>Plazo (meses) *</label><input type="number" min="1" max="12" name="plazoMeses" id="credPlazoInput" required></div>
         <div class="field"><label>Tasa de interes anual (%)</label><input type="number" step="0.1" name="tasaInteres" id="credTasaInput" value="${DB.config.tasaSocio}"></div>
@@ -1630,7 +1749,29 @@ function openCreditoForm(){
     renderCreditosTabla(); return true;
   });
   setTimeout(()=>actualizaLimitesCredito(document.querySelector('#credForm select[name=solicitanteId]')),30);
+  setTimeout(()=>destinoCambio(document.getElementById('credForm'), true),35);
   setTimeout(()=>credPreview(document.getElementById('credForm')),40);
+}
+// Ajusta el formulario según el destino: el crédito Estudiantil usa su propia tasa, no tiene mora y permite pagar al empezar a trabajar.
+function destinoCambio(form, soloVisibilidad){
+  if(!form || !form.elements.destino) return;
+  const est = form.elements.destino.value==='estudiantil';
+  const tasa = form.elements.tasaInteres;
+  if(!soloVisibilidad && tasa){
+    if(est) tasa.value = DB.config.tasaEstudiantil!=null ? DB.config.tasaEstudiantil : 8;
+    else { const sel = form.elements.solicitanteId; if(sel && sel.selectedOptions[0]) tasa.value = tasaParaSolicitante(sel.selectedOptions[0].dataset.comunidad==='true'); }
+  }
+  if(form.elements.modoMora) form.elements.modoMora.disabled = est;
+  if(form.elements.plazoMeses) form.elements.plazoMeses.max = est ? 60 : (form.id==='credForm' ? 12 : 60);
+  const mod = form.elements.modalidad;
+  if(mod){
+    Array.from(mod.options).forEach(o=>{ if(o.value==='alTrabajar'){ o.hidden = !est; o.disabled = !est; } });
+    if(!est && mod.value==='alTrabajar'){ mod.value = 'frances'; modalidadCambio(form); }
+  }
+  const h = document.getElementById('credHelp');
+  if(h && est) h.textContent = `Crédito estudiantil: tasa ${DB.config.tasaEstudiantil!=null?DB.config.tasaEstudiantil:8}% anual, sin mora. Puede pagarse en cuotas mensuales o en un solo pago cuando el estudiante ya esté trabajando.`;
+  else if(h) actualizaLimitesCredito(form.elements.solicitanteId);
+  credPreview(form);
 }
 function actualizaLimitesCredito(sel){
   if(!sel) return;
@@ -1638,7 +1779,9 @@ function actualizaLimitesCredito(sel){
   const max = montoMaxParaSolicitante(esComunidad);
   const tasa = tasaParaSolicitante(esComunidad);
   document.getElementById('credMontoInput').max = max;
-  document.getElementById('credTasaInput').value = tasa;
+  const _est = sel.form && sel.form.elements.destino && sel.form.elements.destino.value==='estudiantil';
+  document.getElementById('credTasaInput').value = _est ? (DB.config.tasaEstudiantil!=null?DB.config.tasaEstudiantil:8) : tasa;
+  if(_est) return;
   document.getElementById('credHelp').textContent = `Monto permitido: ${fmt(DB.config.montoMin)} a ${fmt(max)} - Tasa: ${tasa}% anual - Plazo segun Art. 5 del reglamento de creditos.`;
 }
 
@@ -1706,7 +1849,7 @@ function openCreditoDetalle(id){
       <div class="stat-card"><div class="lbl">Saldo pendiente</div><div class="val" style="font-size:19px">${fmt(saldoPendienteCredito(c))}</div><div class="sub">Capital + interés, ya descontados cuotas y abonos</div></div>
       <div class="stat-card ${totalMoraCredito(c)>0?'warn':''}"><div class="lbl">Mora pendiente de cobro</div><div class="val" style="font-size:19px">${fmt(totalMoraCredito(c))}</div></div>
     </div>
-    <p><strong>Plazo:</strong> ${c.plazoMeses} meses &nbsp; <strong>Tasa:</strong> ${c.tasaInteres}% anual &nbsp; <strong>Destino:</strong> ${c.destino==='productivo'?'Productivo':'Consumo'}</p>
+    <p><strong>Plazo:</strong> ${c.plazoMeses} meses &nbsp; <strong>Tasa:</strong> ${c.tasaInteres}% anual &nbsp; <strong>Destino:</strong> ${textoDestino(c)}</p>
     <p><strong>Forma de pago:</strong> ${esc(textoModalidad(c))}</p>
     ${marcaDetalleHTML(c)}
     <p><strong>Garante:</strong> ${esc(c.garante||'No aplica')} &nbsp; <strong>Conyuge:</strong> ${esc(c.conyuge||'-')}</p>
@@ -1718,7 +1861,7 @@ function openCreditoDetalle(id){
       body += `<div class="helptext" style="background:#FBEBD9">✅ Este crédito lleva <strong>${pctPagado}%</strong> del capital cancelado — es elegible para <strong>Crédito Novación (Art. 10 - Facilidades de créditos)</strong>.
       <br><button class="btn btn-gold btn-sm" style="margin-top:8px" onclick="closeModal();abrirNovacion('${c.id}')">🔄 Generar crédito Novación</button></div>`;
     }
-    body += `<div class="field" style="max-width:340px"><label>Forma de calculo de mora</label>
+    body += c.destino==='estudiantil' ? `<div class="helptext" style="background:var(--rio-100)">🎓 <strong>Crédito estudiantil:</strong> no genera mora. Tasa ${c.tasaInteres}% anual.</div>` : `<div class="field" style="max-width:340px"><label>Forma de calculo de mora</label>
       <select onchange="cambiarModoMora('${c.id}', this.value)">
         <option value="porCuota" ${c.modoMora!=='alFinalPlazo'?'selected':''}>Por cada cuota mensual vencida</option>
         <option value="alFinalPlazo" ${c.modoMora==='alFinalPlazo'?'selected':''}>Solo al vencer todo el plazo</option>
@@ -1742,7 +1885,7 @@ function openCreditoDetalle(id){
       const abonado = t.abonado||0;
       const pendienteCuota = round2(t.cuota - abonado);
       return `<tr><td>${t.numero}</td><td>${fmtDate(t.fechaVenc)}</td><td>${fmt(t.cuota)}</td><td>${abonado>0?fmt(abonado):'-'}</td><td>${t.pagado?'-':fmt(pendienteCuota)}</td><td>${fmt(t.saldo)}</td>
-      <td>${t.pagado?'-':(moraCuota(t)>0?`<span style="color:var(--rojo)">${fmt(moraCuota(t))}</span>`:'-')}</td>
+      <td>${t.pagado?'-':(c.destino!=='estudiantil' && moraCuota(t)>0?`<span style="color:var(--rojo)">${fmt(moraCuota(t))}</span>`:'-')}</td>
       <td>${t.pagado?'<span class="badge ok">Pagada</span>':`<button class="btn btn-sm btn-primary" onclick="registrarPagoCuota('${c.id}',${t.numero})">${abonado>0?'Abonar más':'Abonar / Pagar'}</button>`}</td></tr>`;
     }).join('')}
     </tbody></table></div>
@@ -1808,7 +1951,7 @@ function openEditarCondiciones(credId){
         <div class="field"><label>Monto (US$) *</label><input type="number" step="1" min="${DB.config.montoMin}" max="${max}" name="monto" required value="${c.monto}"></div>
         <div class="field"><label>Plazo (meses) *</label><input type="number" min="1" max="60" name="plazoMeses" required value="${c.plazoMeses}"></div>
         <div class="field"><label>Tasa de interés anual (%)</label><input type="number" step="0.1" name="tasaInteres" value="${c.tasaInteres}"></div>
-        <div class="field"><label>Destino</label><select name="destino"><option value="productivo" ${c.destino==='productivo'?'selected':''}>Actividad productiva</option><option value="consumo" ${c.destino!=='productivo'?'selected':''}>Consumo</option></select></div>
+        <div class="field"><label>Destino</label><select name="destino" onchange="destinoCambio(this.form)"><option value="productivo" ${c.destino==='productivo'?'selected':''}>Actividad productiva</option><option value="consumo" ${(c.destino!=='productivo' && c.destino!=='estudiantil')?'selected':''}>Consumo</option><option value="estudiantil" ${c.destino==='estudiantil'?'selected':''}>Estudiantil (sin mora)</option></select></div>
         <div class="field"><label>Garante</label><input name="garante" value="${esc(c.garante||'')}"></div>
         <div class="field"><label>Cónyuge</label><input name="conyuge" value="${esc(c.conyuge||'')}"></div>
         <div class="field"><label>Forma de cálculo de mora</label><select name="modoMora"><option value="porCuota" ${c.modoMora!=='alFinalPlazo'?'selected':''}>Por cada cuota mensual vencida</option><option value="alFinalPlazo" ${c.modoMora==='alFinalPlazo'?'selected':''}>Solo al vencer todo el plazo</option></select></div>
@@ -1826,7 +1969,7 @@ function openEditarCondiciones(credId){
     setTimeout(()=>openCreditoDetalle(credId),50);
     return true;
   });
-  setTimeout(()=>{ const f = document.getElementById('credEditForm'); if(f) modalidadCambio(f); },40);
+  setTimeout(()=>{ const f = document.getElementById('credEditForm'); if(f){ modalidadCambio(f); destinoCambio(f, true); } },40);
 }
 function eliminarCredito(id){
   const c = DB.creditos.find(x=>x.id===id); if(!c) return;
@@ -2169,6 +2312,58 @@ function fondoMovSocio(m){
   const mu = /Multa pagada — (.+?) \(/.exec(m.concepto||''); if(mu) return mu[1].replace(/&amp;/g,'&');
   return '—';
 }
+/* ---- Corrección de fondos (social y riesgos): editar o eliminar movimientos y corregir el saldo ---- */
+const FONDOS_EDITABLES = ['social','riesgos'];
+function fondoMovBotones(key, m){
+  if(!FONDOS_EDITABLES.includes(key)) return '';
+  return `<button class="btn btn-sm btn-ghost" title="Corregir este movimiento" onclick="editarMovimientoFondo('${m.id}')">✏️</button> <button class="btn btn-sm btn-danger" title="Eliminar este movimiento" onclick="eliminarMovimientoFondo('${m.id}')">🗑️</button>`;
+}
+function efectoMovFondo(m){ return m.tipo==='egreso' ? -Number(m.monto) : Number(m.monto); }
+function refrescarTrasFondo(){ try{ render(); }catch(e){} }
+function editarMovimientoFondo(id){
+  const m = (DB.fondosMovimientos||[]).find(x=>x.id===id); if(!m) return;
+  showModal(`Corregir movimiento — ${FONDO_NOMBRES[m.fondo]}`, 'Cambie el valor o el detalle para corregir un error. El saldo del fondo se ajusta solo.', `
+    <form id="fmEditForm">
+      <div class="grid grid-2">
+        <div class="field"><label>Fecha</label><input type="date" name="fecha" required value="${esc(m.fecha||todayISO())}"></div>
+        <div class="field"><label>Tipo</label><select name="tipo"><option value="ingreso" ${m.tipo==='ingreso'?'selected':''}>Ingreso (suma al fondo)</option><option value="egreso" ${m.tipo==='egreso'?'selected':''}>Egreso (resta del fondo)</option></select></div>
+        <div class="field"><label>Monto (US$)</label><input type="number" step="0.01" min="0" name="monto" required value="${m.monto}"></div>
+        <div class="field"><label>Detalle</label><input name="concepto" value="${esc(m.concepto||'')}"></div>
+      </div>
+      ${/^Distribución de mora/i.test(m.concepto||'')?'<div class="helptext" style="background:#FBEBD9">⚠️ Este valor viene de una mora cobrada. Si lo cambia, la alarma de reparto de mora puede encenderse.</div>':''}
+    </form>`, ()=>{
+    const d = Object.fromEntries(new FormData(document.getElementById('fmEditForm')).entries());
+    const monto = round2(Math.abs(Number(d.monto)));
+    if(isNaN(monto)){ toast('Monto inválido','err'); return false; }
+    const antes = efectoMovFondo(m);
+    m.fecha = d.fecha || m.fecha; m.tipo = d.tipo==='egreso'?'egreso':'ingreso'; m.monto = monto; m.concepto = (d.concepto||'').trim();
+    DB.fondos[m.fondo] = round2((DB.fondos[m.fondo]||0) - antes + efectoMovFondo(m));
+    saveDB(); toast('Movimiento corregido'); refrescarTrasFondo(); return true;
+  });
+}
+function eliminarMovimientoFondo(id){
+  const m = (DB.fondosMovimientos||[]).find(x=>x.id===id); if(!m) return;
+  if(!confirm(`¿Eliminar este movimiento de ${FONDO_NOMBRES[m.fondo]} por ${fmt(m.monto)}${m.concepto?' ('+m.concepto+')':''}?\n\nEl saldo del fondo se ajustará solo.`)) return;
+  DB.fondos[m.fondo] = round2((DB.fondos[m.fondo]||0) - efectoMovFondo(m));
+  DB.fondosMovimientos = DB.fondosMovimientos.filter(x=>x.id!==id);
+  saveDB(); toast('Movimiento eliminado'); refrescarTrasFondo();
+}
+function corregirSaldoFondo(key){
+  const actual = round2(DB.fondos[key]||0);
+  showModal(`Corregir saldo — ${FONDO_NOMBRES[key]}`, `Saldo actual: ${fmt(actual)}. Escriba el valor correcto; la diferencia queda registrada como ajuste.`, `
+    <form id="fmSaldoForm">
+      <div class="field"><label>Saldo correcto (US$)</label><input type="number" step="0.01" name="saldo" required value="${actual}"></div>
+      <div class="field"><label>Motivo del ajuste</label><input name="motivo" placeholder="Ej: se quitó un valor de ejemplo"></div>
+    </form>`, ()=>{
+    const d = Object.fromEntries(new FormData(document.getElementById('fmSaldoForm')).entries());
+    const nuevo = round2(Number(d.saldo));
+    if(isNaN(nuevo)){ toast('Valor inválido','err'); return false; }
+    const dif = round2(nuevo - actual);
+    if(Math.abs(dif) < 0.005){ toast('El saldo ya tiene ese valor'); return true; }
+    registrarMovimientoFondo(key, dif>0?'ingreso':'egreso', Math.abs(dif), 'Saldo inicial / corrección manual'+((d.motivo||'').trim()?' — '+d.motivo.trim():''), null, {fecha:todayISO()});
+    saveDB(); toast('Saldo corregido'); refrescarTrasFondo(); return true;
+  });
+}
 function renderTarjetaFondo(key, label){
   const movs = (DB.fondosMovimientos||[]).filter(m=>m.fondo===key).sort((a,b)=>b.fecha.localeCompare(a.fecha));
   const ingresos = round2(movs.filter(m=>m.tipo==='ingreso').reduce((a,m)=>a+m.monto,0));
@@ -2180,10 +2375,13 @@ function renderTarjetaFondo(key, label){
       <div class="stat-card" style="padding:8px;cursor:pointer" onclick="openFondoDetalle('${key}','egr')" title="Ver en qué se gastó"><div class="lbl" style="font-size:10px">Egresos ▸</div><div class="val" style="font-size:14px">${fmt(egresos)}</div></div>
       <div class="stat-card" style="padding:8px;cursor:pointer" onclick="openFondoDetalle('${key}','ing')" title="Ver de dónde proviene el saldo"><div class="lbl" style="font-size:10px">Saldo ▸</div><div class="val" style="font-size:14px">${fmt(DB.fondos[key]||0)}</div></div>
     </div>
-    <button class="btn btn-danger btn-sm" style="margin-bottom:10px" onclick="registrarEgresoFondo('${key}')">− Registrar egreso</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn btn-danger btn-sm" onclick="registrarEgresoFondo('${key}')">− Registrar egreso</button>
+      ${FONDOS_EDITABLES.includes(key)?`<button class="btn btn-gold btn-sm solo-editor" onclick="corregirSaldoFondo('${key}')">✏️ Corregir saldo</button>`:''}
+    </div>
     ${renderResumenFondoPorSocio(movs)}
-    <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Socio</th><th>Concepto</th><th>Monto</th></tr></thead><tbody>
-      ${movs.slice(0,150).map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${m.tipo==='ingreso'?'Ingreso':'Egreso'}</td><td><strong>${esc(m.tipo==='ingreso'?fondoMovSocio(m):(fondoMovSocio(m)!=='—'?fondoMovSocio(m):''))}</strong></td><td style="font-size:11.5px">${esc(m.concepto||'')}</td><td>${m.tipo==='egreso'?'-':''}${fmt(m.monto)}</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
+    <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Socio</th><th>Concepto</th><th>Monto</th><th></th></tr></thead><tbody>
+      ${movs.slice(0,150).map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${m.tipo==='ingreso'?'Ingreso':'Egreso'}</td><td><strong>${esc(m.tipo==='ingreso'?fondoMovSocio(m):(fondoMovSocio(m)!=='—'?fondoMovSocio(m):''))}</strong></td><td style="font-size:11.5px">${esc(m.concepto||'')}</td><td>${m.tipo==='egreso'?'-':''}${fmt(m.monto)}</td><td style="white-space:nowrap" class="solo-editor">${fondoMovBotones(key,m)}</td></tr>`).join('') || '<tr><td colspan="6" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
     </tbody></table></div>
   </div>`;
 }
@@ -2248,7 +2446,8 @@ function calcularBalanceAnual(anio){
   const promedioMonto = colocados.length ? round2(colocadoBruto/colocados.length) : 0;
   const promedioPlazo = colocados.length ? round2(colocados.reduce((a,c)=>a+c.plazoMeses,0)/colocados.length) : 0;
   const productivos = colocados.filter(c=>c.destino==='productivo');
-  const consumo = colocados.filter(c=>c.destino!=='productivo');
+  const consumo = colocados.filter(c=>c.destino!=='productivo' && c.destino!=='estudiantil');
+  const estudiantiles = colocados.filter(c=>c.destino==='estudiantil');
   const aSocios = colocados.filter(c=>{ const so = socioById(c.solicitanteId); return so && so.esComunidad; });
   const aExternos = colocados.filter(c=>{ const so = socioById(c.solicitanteId); return so && !so.esComunidad; });
   const porNovacion = colocados.filter(c=>c.novacionDe).length;
@@ -2372,7 +2571,7 @@ function calcularBalanceAnual(anio){
   ];
 
   return { anio:Number(anio), A, colocados, colocadoBruto, colocadoNeto, colocadoMes, cobradoCapital, cobradoInteres, cobradoTotal, recuperadoMes, interesMes, interesProgramado,
-    promedioMonto, promedioPlazo, productivos, consumo, aSocios, aExternos, porNovacion, novacionesAnio, canceladosAnio, solicitudesAnio, rechazadosAnio, pendientes,
+    promedioMonto, promedioPlazo, productivos, consumo, estudiantiles, aSocios, aExternos, porNovacion, novacionesAnio, canceladosAnio, solicitudesAnio, rechazadosAnio, pendientes,
     carteraResol, carteraAdmAnt, nResol, nAdmAnt, semaforo, cartera, morosidad, topMora, moraCobradaAnio, moraCondonadaAnio, moraMes, moraPendiente,
     multasCobradasAnio, multasMes, multasPorTipo, justificadas, multasPendientes,
     depositosAnio, retirosAnio, interesAhorroAnio, depositosMes, retirosMes, ahorros, cuentasActivas, ahorristas,
@@ -2515,7 +2714,7 @@ function renderBalance(main){
         ${balFila('Monto entregado (bruto)', fmt(m.colocadoBruto))}
         ${balFila('Monto neto recibido por socios (sin desgravamen)', fmt(m.colocadoNeto))}
         ${balFila('Monto promedio / plazo promedio', `${fmt(m.promedioMonto)} / ${m.promedioPlazo} meses`)}
-        ${balFila('Para producción / para consumo', `${m.productivos.length} / ${m.consumo.length}`)}
+        ${balFila('Para producción / para consumo / estudiantiles', `${m.productivos.length} / ${m.consumo.length} / ${m.estudiantiles.length}`)}
         ${balFila('A socios de la comunidad / a clientes externos', `${m.aSocios.length} / ${m.aExternos.length}`)}
         ${balFila('Créditos por novación (Art. 10)', m.porNovacion)}
         ${balFila('Créditos cancelados en el año', m.canceladosAnio)}
@@ -3006,7 +3205,7 @@ function renderMoraCobrada(main){
   const cuadra = (v,esp)=> Math.abs(v-esp) <= 0.011 + 0.006*lista.length;
   main.innerHTML = `
     <div class="topbar">
-      <div><h2>Mora cobrada</h2><p class="desc">Total de mora cobrada y cómo se reparte según el reglamento (Art. 15 de Créditos): 50% se capitaliza al cierre del año calendario, 25% al Fondo Social y 25% al Fondo de Gestión de Riesgos.</p></div>
+      <div><h2>Mora cobrada</h2><p class="desc">Total de mora cobrada y cómo se reparte según el reglamento (Art. 15 de Créditos): 50% queda disponible como fondo de capitalización (se capitaliza solo con autorización manual al cierre del año), 25% al Fondo Social y 25% al Fondo de Gestión de Riesgos.</p></div>
       <label style="font-size:12.5px;font-weight:600">Año
         <select style="width:auto;display:inline-block;margin-left:6px" onchange="window._moraAnio=this.value;renderMoraCobrada(document.getElementById('mainContent'))">
           <option value="todos" ${sel==='todos'?'selected':''}>Todos los años</option>${anios.map(a=>`<option value="${a}" ${a===sel?'selected':''}>${a}</option>`).join('')}
@@ -3019,7 +3218,19 @@ function renderMoraCobrada(main){
       <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('social','ing')"><div class="lbl">25% · Fondo Social</div><div class="val">${fmt(r.soc)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('social'))} ${cuadra(regFondo('social'),r.soc)?'✔':'⚠️'} · <strong>ver →</strong></div></div>
       <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('riesgos','ing')"><div class="lbl">25% · Gestión de Riesgos</div><div class="val">${fmt(r.rie)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('riesgos'))} ${cuadra(regFondo('riesgos'),r.rie)?'✔':'⚠️'} · <strong>ver →</strong></div></div>
     </div>
-    <p class="hint">El 50% para capitalizar no se guarda en un fondo aparte: ya cuenta dentro del saldo disponible para créditos hasta que la Asamblea lo capitalice.</p>
+    <div class="card" style="margin-bottom:14px">
+      <h4 style="margin:0 0 8px">🌱 Fondo de capitalización de moras (50%)</h4>
+      <div class="grid grid-3" style="margin-bottom:10px">
+        <div class="stat-card"><div class="lbl">50% acumulado (todos los años)</div><div class="val" style="font-size:20px">${fmt(round2(moraCobradaTotal()*0.5))}</div></div>
+        <div class="stat-card"><div class="lbl">Ya capitalizado</div><div class="val" style="font-size:20px">${fmt(moraCapitalizada())}</div></div>
+        <div class="stat-card ${moraCobradaParaFondoCredito()>0?'warn':''}"><div class="lbl">Pendiente de autorizar</div><div class="val" style="font-size:20px">${fmt(moraCobradaParaFondoCredito())}</div><div class="sub">Sigue disponible para créditos</div></div>
+      </div>
+      <button class="btn btn-gold btn-sm solo-editor" onclick="openCapitalizarMora()" ${moraCobradaParaFondoCredito()<0.01?'disabled':''}>✅ Autorizar capitalización</button>
+      ${capitalizacionesMoraVigentes().length?`<div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Fecha</th><th>Monto</th><th>Autorizado por</th><th>Acta</th><th></th></tr></thead><tbody>
+        ${capitalizacionesMoraVigentes().map(x=>`<tr><td>${fmtDate(x.fecha)}</td><td>${fmt(x.monto)}</td><td>${esc(x.autorizadoPor||'—')}</td><td>${esc(x.ref||'—')}</td><td class="solo-editor"><button class="btn btn-sm btn-danger" onclick="anularCapitalizacionMora('${x.id}')">Anular</button></td></tr>`).join('')}
+      </tbody></table></div>`:''}
+      <p class="hint" style="margin-top:8px">El 50% se mantiene visible aquí y cuenta en el saldo disponible para créditos. Solo pasa al capital cuando usted autoriza la capitalización (al cierre del año).</p>
+    </div>
     <div class="grid grid-2" style="align-items:start;margin-top:14px">
       <div class="card"><h4 style="margin:0 0 8px">Cobros de mora (socio que pagó)</h4>
         ${lista.length?`<div class="table-wrap" style="max-height:420px;overflow:auto"><table><thead><tr><th>Fecha</th><th>Socio</th><th>Crédito</th><th>Cobrado</th><th>50%</th><th>25%</th><th>25%</th></tr></thead><tbody>
@@ -3262,7 +3473,7 @@ function genSolicitudCredito(credId){
       <tr><th>Plazo</th><td>${c.plazoMeses} meses</td></tr>
       <tr><th>Tasa de interes (Art. 7)</th><td>${c.tasaInteres}% anual</td></tr>
       <tr><th>Forma de pago solicitada</th><td>${esc(textoModalidad(c))}</td></tr>
-      <tr><th>Destino del credito (Art. 3)</th><td>${c.destino==='productivo'?'Actividad productiva':'Consumo'}</td></tr>
+      <tr><th>Destino del credito (Art. 3)</th><td>${textoDestino(c)}</td></tr>
       <tr><th>Garante (Art. 12)</th><td>${esc(c.garante||'No aplica')}</td></tr>
       <tr><th>Conyuge (Art. 12b)</th><td>${esc(c.conyuge||'________________________')}</td></tr>
     </table>
@@ -3313,7 +3524,7 @@ function genEntregaCredito(credId){
       <tr><th>Forma de pago (Art. 6)</th><td>${esc(textoModalidad(c))}</td></tr>
       <tr><th>Primera cuota</th><td>${c.tabla&&c.tabla[0]?fmtDate(c.tabla[0].fechaVenc):'-'}</td></tr>
       <tr><th>Ultima cuota</th><td>${c.tabla&&c.tabla.length?fmtDate(c.tabla[c.tabla.length-1].fechaVenc):'-'}</td></tr>
-      <tr><th>Forma de calculo de mora (Art. 11)</th><td>${c.modoMora==='alFinalPlazo'?'Solo al vencer todo el plazo':'Por cada cuota vencida'} - ${fmt(DB.config.moraDiaria)} por dia</td></tr>
+      <tr><th>Forma de calculo de mora (Art. 11)</th><td>${c.destino==='estudiantil'?'No aplica (crédito estudiantil, sin mora)':(c.modoMora==='alFinalPlazo'?'Solo al vencer todo el plazo':'Por cada cuota vencida')+' - '+fmt(DB.config.moraDiaria)+' por dia'}</td></tr>
     </table>
     <p><strong>PRIMERA:</strong> La Caja hace entrega real y efectiva del monto neto senalado al/la beneficiario/a, una vez descontado el aporte obligatorio al Fondo de Desgravamen, y el/la beneficiario/a declara recibirlo a su entera satisfaccion.</p>
     <p><strong>SEGUNDA:</strong> El/la beneficiario/a se compromete a cancelar puntualmente cada cuota en las fechas de la siguiente tabla de amortizacion, aceptando la mora establecida en caso de atraso, conforme al Art. 11 del Reglamento de Creditos.</p>
@@ -3360,6 +3571,7 @@ function renderConfig(main){
       <div class="grid grid-3">
         <div class="field"><label>Tasa socios (% anual)</label><input type="number" step="0.1" name="tasaSocio" value="${c.tasaSocio}"></div>
         <div class="field"><label>Tasa clientes (% anual)</label><input type="number" step="0.1" name="tasaNoSocio" value="${c.tasaNoSocio}"></div>
+        <div class="field"><label>Tasa crédito estudiantil (% anual)</label><input type="number" step="0.1" name="tasaEstudiantil" value="${c.tasaEstudiantil!=null?c.tasaEstudiantil:8}"></div>
         <div class="field"><label>Monto mínimo (US$)</label><input type="number" step="1" name="montoMin" value="${c.montoMin}"></div>
         <div class="field"><label>Monto máximo socios (US$)</label><input type="number" step="1" name="montoMaxSocio" value="${c.montoMaxSocio}"></div>
         <div class="field"><label>Monto máximo clientes (US$)</label><input type="number" step="1" name="montoMaxNoSocio" value="${c.montoMaxNoSocio}"></div>
@@ -3554,6 +3766,8 @@ function aplicarDBRemota(nuevaDB){
   nuevaDB.fondosMovimientos = nuevaDB.fondosMovimientos||[];
   nuevaDB.waLog = Array.isArray(nuevaDB.waLog) ? nuevaDB.waLog : (DB.waLog||[]);
   nuevaDB.asambleas = Array.isArray(nuevaDB.asambleas) ? nuevaDB.asambleas : (DB.asambleas||[]);
+  nuevaDB.usuarios = (Array.isArray(nuevaDB.usuarios) && nuevaDB.usuarios.length) ? nuevaDB.usuarios : (DB.usuarios||[]);
+  nuevaDB.capitalizacionesMora = Array.isArray(nuevaDB.capitalizacionesMora) ? nuevaDB.capitalizacionesMora : (DB.capitalizacionesMora||[]);
   nuevaDB.capitalComunitario = Array.isArray(nuevaDB.capitalComunitario) ? normalizarCapitalComunitario(nuevaDB.capitalComunitario) : normalizarCapitalComunitario(DB.capitalComunitario);
   DB = nuevaDB;
   saveDB(true);
@@ -3742,6 +3956,7 @@ function restaurarRespaldo(){
   const inp = document.getElementById('restoreFile');
   if(!inp.files.length){ toast('Seleccione un archivo primero','err'); return; }
   if(!confirm('Esto reemplazará todos los datos actuales en este dispositivo. ¿Continuar?')) return;
+  const usuariosPrevios = (DB.usuarios||[]).slice();
   const reader = new FileReader();
   reader.onload = (e)=>{
     try{
@@ -3754,6 +3969,8 @@ function restaurarRespaldo(){
       DB.capitalComunitario = normalizarCapitalComunitario(DB.capitalComunitario);
       DB.waLog = Array.isArray(DB.waLog) ? DB.waLog : [];
       DB.asambleas = Array.isArray(DB.asambleas) ? DB.asambleas : [];
+      DB.usuarios = (Array.isArray(DB.usuarios) && DB.usuarios.length) ? DB.usuarios : (usuariosPrevios||[]);
+      DB.capitalizacionesMora = Array.isArray(DB.capitalizacionesMora) ? DB.capitalizacionesMora : [];
       saveDB(); toast('Datos restaurados correctamente'); render();
     }catch(err){ toast('Archivo inválido','err'); }
   };
@@ -3777,6 +3994,7 @@ function verificarRecordatorioRespaldo(){
 /* ================= MODAL genérico ================= */
 let _modalOnConfirm = null;
 function showModal(title, desc, bodyHTML, onConfirm, hideConfirm){
+  if(onConfirm && !hideConfirm && !puedeEditar()){ toast('👁️ Solo lectura: su usuario puede ver la información pero no modificarla','err'); return; }
   let bg = document.getElementById('modalBg');
   if(!bg){
     bg = document.createElement('div'); bg.id='modalBg'; bg.className='modal-bg';
@@ -3857,47 +4075,90 @@ function passCoincide(auth, pass){
   const p = String(pass==null?'':pass);
   return [p, p.trim(), p.trim()+' '].some(c=>simpleHash(c)===auth.passHash);
 }
-function iniciarSeguridad(){
-  const auth = loadAuth();
-  if(!auth){
-    mostrarPantallaConfigurarAcceso();
-  } else if(sessionStorage.getItem('cajaOSF_unlocked')==='1'){
-    arrancarApp();
-  } else {
-    mostrarPantallaLogin(auth);
+/* ---- Usuarios y permisos: hasta 3 editores; los demás usuarios solo pueden ver ---- */
+async function hashClave(usuario, clave){
+  const txt = 'cajaOSF|'+normUsuario(usuario)+'|'+String(clave==null?'':clave).trim();
+  try{
+    if(window.crypto && crypto.subtle){
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(txt));
+      return 's256:'+Array.from(new Uint8Array(buf)).map(x=>x.toString(16).padStart(2,'0')).join('');
+    }
+  }catch(e){}
+  return simpleHash(txt);
+}
+async function claveCoincide(u, clave){
+  if(!u) return false;
+  const h = await hashClave(u.usuario, clave);
+  if(h===u.passHash) return true;
+  return simpleHash('cajaOSF|'+normUsuario(u.usuario)+'|'+String(clave==null?'':clave).trim())===u.passHash;
+}
+function contarEditores(excluirId){ return (DB.usuarios||[]).filter(u=>u.rol!=='lector' && u.id!==excluirId).length; }
+function iniciarSesion(rec){
+  SESION = { usuario: rec.usuario, rol: rec.rol==='lector' ? 'lector' : 'editor' };
+  sessionStorage.setItem('cajaOSF_unlocked','1');
+  sessionStorage.setItem('cajaOSF_rol', SESION.rol);
+  sessionStorage.setItem('cajaOSF_user', SESION.usuario||'');
+  document.getElementById('authOverlay').style.display='none';
+  arrancarApp();
+}
+function cerrarSesion(){
+  sessionStorage.removeItem('cajaOSF_unlocked'); sessionStorage.removeItem('cajaOSF_rol'); sessionStorage.removeItem('cajaOSF_user');
+  location.reload();
+}
+function aplicarModoSesion(){
+  document.body.classList.toggle('solo-lectura', !puedeEditar());
+  let ban = document.getElementById('lecturaBanner');
+  if(!puedeEditar()){
+    if(!ban){ ban = document.createElement('div'); ban.id='lecturaBanner'; ban.className='no-print'; document.body.insertBefore(ban, document.body.firstChild); }
+    ban.textContent = `👁️ Modo solo lectura — usuario ${SESION.usuario||''}: puede consultar toda la información, pero no modificarla.`;
+  } else if(ban){ ban.remove(); }
+  const box = document.getElementById('sesionBox');
+  if(box){
+    box.innerHTML = SESION.usuario
+      ? `<div style="font-size:12px;color:#fff;opacity:.9;text-align:center;margin-bottom:4px">👤 ${esc(SESION.usuario)} · ${puedeEditar()?'Editor':'Solo lectura'}</div><button class="btn btn-ghost btn-sm" style="width:100%;justify-content:center;color:#fff;border-color:rgba(255,255,255,.35)" onclick="cerrarSesion()">Salir</button>`
+      : '';
   }
+}
+function iniciarSeguridad(){
+  const users = DB.usuarios||[];
+  const legacy = loadAuth();
+  if(sessionStorage.getItem('cajaOSF_unlocked')==='1'){
+    SESION = { usuario: sessionStorage.getItem('cajaOSF_user')||null, rol: sessionStorage.getItem('cajaOSF_rol')==='lector' ? 'lector' : 'editor' };
+    arrancarApp();
+  } else if(users.length){ mostrarPantallaLogin(null);
+  } else if(legacy){ mostrarPantallaLogin(legacy);
+  } else { mostrarPantallaConfigurarAcceso(); }
 }
 function mostrarPantallaConfigurarAcceso(){
   document.getElementById('authTitle').textContent = 'Configure el acceso a la app';
-  document.getElementById('authDesc').textContent = 'Cree un usuario y una contraseña para este dispositivo, así se evita que alguien borre información sin querer. Guárdelos en un lugar seguro.';
+  document.getElementById('authDesc').textContent = 'Cree el primer usuario (editor). Luego podrá crear hasta 3 editores y todos los usuarios de solo consulta que necesite. Guarde la clave en un lugar seguro.';
   document.getElementById('authFormWrap').innerHTML = `
     <form id="setupAuthForm" style="text-align:left">
       <div class="field"><label>Usuario</label><input name="usuario" required placeholder="ej: tesoreria" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username"></div>
       <div class="field"><label>Contraseña</label><input type="password" name="pass" required minlength="4" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="new-password"></div>
       <div class="field"><label>Repetir contraseña</label><input type="password" name="pass2" required minlength="4" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="new-password"></div>
-      <label style="font-size:12.5px;display:block;margin-bottom:8px"><input type="checkbox" style="width:auto;display:inline-block;margin-right:6px" onchange="this.form.pass.type=this.checked?'text':'password';this.form.pass2.type=this.checked?'text':'password'">Mostrar contraseña</label>
       <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;margin-top:6px">Crear acceso y continuar</button>
     </form>
     <p style="margin-top:14px"><button class="btn btn-ghost btn-sm" onclick="omitirConfiguracionAcceso()">Configurar después</button></p>
   `;
   document.getElementById('authOverlay').style.display = 'flex';
-  document.getElementById('setupAuthForm').addEventListener('submit',(e)=>{
+  document.getElementById('setupAuthForm').addEventListener('submit', async (e)=>{
     e.preventDefault();
     const d = Object.fromEntries(new FormData(e.target).entries());
     if(d.pass.trim() !== d.pass2.trim()){ toast('Las contraseñas no coinciden','err'); return; }
-    saveAuth({ usuario: d.usuario.trim(), passHash: simpleHash(d.pass.trim()) });
-    sessionStorage.setItem('cajaOSF_unlocked','1');
-    document.getElementById('authOverlay').style.display='none';
-    arrancarApp();
+    const rec = { id:uid('us'), usuario:d.usuario.trim(), passHash: await hashClave(d.usuario, d.pass), rol:'editor' };
+    DB.usuarios = [rec]; saveDB(true);
+    iniciarSesion(rec);
     toast('Acceso configurado correctamente');
   });
 }
 function omitirConfiguracionAcceso(){
   document.getElementById('authOverlay').style.display='none';
   sessionStorage.setItem('cajaOSF_unlocked','1');
+  SESION = { usuario:null, rol:'editor' };
   arrancarApp();
 }
-function mostrarPantallaLogin(auth){
+function mostrarPantallaLogin(legacy){
   document.getElementById('authTitle').textContent = 'Acceso a la aplicación';
   document.getElementById('authDesc').textContent = 'Ingrese su usuario y contraseña para continuar.';
   document.getElementById('authFormWrap').innerHTML = `
@@ -3911,19 +4172,31 @@ function mostrarPantallaLogin(auth){
     <p style="margin-top:14px"><button class="btn btn-ghost btn-sm" onclick="olvidoContrasena()">¿Olvidó su contraseña?</button></p>
   `;
   document.getElementById('authOverlay').style.display = 'flex';
-  document.getElementById('loginAuthForm').addEventListener('submit',(e)=>{
+  document.getElementById('loginAuthForm').addEventListener('submit', async (e)=>{
     e.preventDefault();
     const d = Object.fromEntries(new FormData(e.target).entries());
-    if(normUsuario(d.usuario)===normUsuario(auth.usuario) && passCoincide(auth, d.pass)){
-      sessionStorage.setItem('cajaOSF_unlocked','1');
-      document.getElementById('authOverlay').style.display='none';
-      arrancarApp();
-    } else {
-      document.getElementById('loginError').style.display='block';
+    const users = DB.usuarios||[];
+    let ok = false, rec = null;
+    if(users.length){
+      rec = users.find(u=>normUsuario(u.usuario)===normUsuario(d.usuario));
+      ok = !!rec && await claveCoincide(rec, d.pass);
+    } else if(legacy){
+      ok = normUsuario(d.usuario)===normUsuario(legacy.usuario) && passCoincide(legacy, d.pass);
+      if(ok){
+        // Migración: el usuario que ya existía en este dispositivo pasa a ser el primer editor.
+        rec = { id:uid('us'), usuario:legacy.usuario.trim(), passHash: await hashClave(legacy.usuario, d.pass), rol:'editor' };
+        DB.usuarios = [rec]; saveDB(true);
+      }
     }
+    if(ok && rec){ iniciarSesion(rec); }
+    else { document.getElementById('loginError').style.display='block'; }
   });
 }
 function olvidoContrasena(){
+  if((DB.usuarios||[]).length){
+    alert('Pida a uno de los editores que le cambie la contraseña desde "Respaldo de datos" → "Usuarios y permisos". Si ningún editor la recuerda, comuníquese con quien administra la aplicación.');
+    return;
+  }
   const t = prompt('Esto NO borra sus datos (socios, créditos, ahorros). Solo quita el usuario y la contraseña de ESTE dispositivo para que pueda crear unos nuevos.\n\nPara continuar escriba la palabra RESTABLECER:');
   if(t===null) return;
   if(t.trim().toUpperCase()!=='RESTABLECER'){ toast('No se realizaron cambios','err'); return; }
@@ -3933,37 +4206,95 @@ function olvidoContrasena(){
   toast('Cree ahora un usuario y contraseña nuevos');
 }
 function renderSeguridadCard(){
-  const auth = loadAuth();
+  const users = DB.usuarios||[];
+  const ed = contarEditores();
+  const filas = users.map(u=>`<tr><td><strong>${esc(u.usuario)}</strong></td><td>${u.rol==='lector'?'<span class="badge info">Solo lectura</span>':'<span class="badge ok">Editor</span>'}</td>
+      <td style="white-space:nowrap" class="solo-editor"><button class="btn btn-sm btn-ghost" onclick="openUsuarioForm('${u.id}')">✏️ Editar</button> <button class="btn btn-sm btn-danger" onclick="eliminarUsuario('${u.id}')">🗑️</button></td></tr>`).join('');
   return `<div class="card" style="margin-bottom:16px">
-    <h3 style="margin-top:0">🔒 Acceso a la aplicación (este dispositivo)</h3>
-    <p style="font-size:13.5px;color:var(--tinta-suave)">${auth? `Usuario configurado: <strong>${esc(auth.usuario)}</strong>. Se pide usuario y contraseña cada vez que se abre la app en este dispositivo, para evitar borrados accidentales.` : 'Todavía no ha configurado usuario y contraseña en este dispositivo.'}</p>
-    <button class="btn btn-gold btn-sm" onclick="cambiarCredencialesAcceso()">${auth?'Cambiar usuario/contraseña':'Configurar usuario y contraseña'}</button>
+    <h3 style="margin-top:0">🔒 Usuarios y permisos</h3>
+    ${users.length ? `
+      <p style="font-size:13.5px;color:var(--tinta-suave)">Hasta <strong>${MAX_EDITORES} editores</strong> pueden registrar y modificar datos (hoy: ${ed} de ${MAX_EDITORES}). Los demás usuarios entran en <strong>solo lectura</strong>: ven toda la información, pero no pueden cambiarla.</p>
+      <div class="table-wrap" style="margin-bottom:10px"><table><thead><tr><th>Usuario</th><th>Permiso</th><th class="solo-editor"></th></tr></thead><tbody>${filas}</tbody></table></div>
+      <button class="btn btn-gold btn-sm solo-editor" onclick="openUsuarioForm()">+ Agregar usuario</button>
+      <div class="hint" style="margin-top:8px">Para que los usuarios funcionen en todos los celulares, un editor debe usar "Subir" en la pestaña Google Sheets y en los otros dispositivos "Traer". Es una protección para evitar cambios por error; no reemplaza la seguridad de un servidor.</div>
+    ` : `
+      <p style="font-size:13.5px;color:var(--tinta-suave)">Todavía no hay usuarios: cualquiera que abra la app puede modificar datos. Cree el primer usuario (será editor) para activar el control de acceso.</p>
+      <button class="btn btn-gold btn-sm" onclick="openUsuarioForm()">Crear primer usuario</button>`}
   </div>`;
 }
-function cambiarCredencialesAcceso(){
-  const auth = loadAuth();
-  showModal(auth?'Cambiar usuario y contraseña':'Configurar usuario y contraseña', 'Esto protege este dispositivo contra borrados accidentales. Guarde estos datos en un lugar seguro.', `
-    <form id="credAccesoForm">
-      ${auth?`<div class="field"><label>Contraseña actual</label><input type="password" name="passActual" required></div>`:''}
-      <div class="field"><label>Nuevo usuario</label><input name="usuario" required value="${auth?esc(auth.usuario):''}"></div>
-      <div class="field"><label>Nueva contraseña</label><input type="password" name="pass" required minlength="4"></div>
-      <div class="field"><label>Repetir nueva contraseña</label><input type="password" name="pass2" required minlength="4"></div>
-    </form>
-  `, ()=>{
-    const f = document.getElementById('credAccesoForm'); const d = Object.fromEntries(new FormData(f).entries());
-    if(auth && !passCoincide(auth, d.passActual)){ toast('La contraseña actual no es correcta','err'); return false; }
-    if(d.pass.trim()!==d.pass2.trim()){ toast('Las contraseñas nuevas no coinciden','err'); return false; }
-    saveAuth({usuario:d.usuario.trim(), passHash:simpleHash(d.pass.trim())});
-    toast('Acceso actualizado'); if(currentTab==='respaldo') renderRespaldo(document.getElementById('mainContent'));
-    return true;
+function openUsuarioForm(id){
+  const users = DB.usuarios||[];
+  const u = id ? users.find(x=>x.id===id) : null;
+  const primero = !users.length;
+  showModal(u?`Editar usuario — ${u.usuario}`:(primero?'Crear primer usuario':'Agregar usuario'), primero?'El primer usuario será editor.':`Editores: ${contarEditores()} de ${MAX_EDITORES}. Los usuarios de solo lectura no tienen límite.`, `
+    <form id="usuarioForm">
+      <div class="field"><label>Usuario *</label><input name="usuario" required value="${u?esc(u.usuario):''}" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+      <div class="field"><label>${u?'Nueva contraseña (deje vacío para no cambiarla)':'Contraseña *'}</label><input type="password" name="pass" ${u?'':'required'} minlength="4" autocomplete="new-password"></div>
+      <div class="field"><label>Permiso</label><select name="rol" ${primero?'disabled':''}>
+        <option value="editor" ${(!u||u.rol!=='lector')?'selected':''}>Editor (puede registrar y modificar)</option>
+        <option value="lector" ${(u&&u.rol==='lector')?'selected':''}>Solo lectura (solo ver)</option></select></div>
+    </form>`, ()=>{
+    const d = Object.fromEntries(new FormData(document.getElementById('usuarioForm')).entries());
+    const nombre = (d.usuario||'').trim();
+    const rol = primero ? 'editor' : (d.rol==='lector'?'lector':'editor');
+    if(!nombre){ toast('Escriba el usuario','err'); return false; }
+    if(users.some(x=>x.id!==(u&&u.id) && normUsuario(x.usuario)===normUsuario(nombre))){ toast('Ese usuario ya existe','err'); return false; }
+    if(!u && (d.pass||'').trim().length<4){ toast('La contraseña debe tener al menos 4 caracteres','err'); return false; }
+    if(rol==='editor' && contarEditores(u&&u.id) >= MAX_EDITORES){ toast(`Ya hay ${MAX_EDITORES} editores. Cambie a uno a "Solo lectura" primero.`,'err'); return false; }
+    if(u && u.rol!=='lector' && rol==='lector' && contarEditores(u.id)===0){ toast('Debe quedar al menos un editor','err'); return false; }
+    (async()=>{
+      const claveNueva = (d.pass||'').trim();
+      if(u){
+        const cambioNombre = normUsuario(u.usuario)!==normUsuario(nombre);
+        u.usuario = nombre; u.rol = rol;
+        if(claveNueva) u.passHash = await hashClave(nombre, claveNueva);
+        else if(cambioNombre){ toast('Al cambiar el nombre debe escribir también una contraseña nueva','err'); return; }
+      } else {
+        DB.usuarios = DB.usuarios||[];
+        DB.usuarios.push({ id:uid('us'), usuario:nombre, passHash: await hashClave(nombre, claveNueva), rol });
+      }
+      if(primero){ const rec = DB.usuarios[0]; saveDB(true); closeModal(); iniciarSesion(rec); return; }
+      saveDB(); closeModal(); toast('Usuario guardado'); render();
+    })();
+    return false;
   });
 }
+function eliminarUsuario(id){
+  const u = (DB.usuarios||[]).find(x=>x.id===id); if(!u) return;
+  if(u.rol!=='lector' && contarEditores(id)===0){ toast('Debe quedar al menos un editor','err'); return; }
+  if(u.usuario===SESION.usuario){ toast('No puede eliminar su propio usuario mientras lo está usando','err'); return; }
+  if(!confirm(`¿Eliminar el usuario "${u.usuario}"?`)) return;
+  DB.usuarios = DB.usuarios.filter(x=>x.id!==id);
+  saveDB(); toast('Usuario eliminado'); render();
+}
+function cambiarCredencialesAcceso(){ openUsuarioForm(); }
+
+/* ---- Bloqueos para el modo solo lectura ---- */
+(function(){
+  const _confirm = window.confirm.bind(window), _prompt = window.prompt.bind(window);
+  window.confirm = function(m){
+    if(puedeEditar() || /datos (más recientes|en Google Sheets)|parece tener datos/i.test(String(m))) return _confirm(m);
+    toast('👁️ Solo lectura: no puede modificar datos','err'); return false;
+  };
+  window.prompt = function(m, v){
+    if(puedeEditar()) return _prompt(m, v);
+    toast('👁️ Solo lectura: no puede modificar datos','err'); return null;
+  };
+  ['sincronizarGoogleSheets','restaurarRespaldo','reiniciarDatosOperativos','guardarConfigSheets'].forEach(n=>{
+    const f = window[n]; if(typeof f!=='function') return;
+    window[n] = function(){
+      if(!puedeEditar()){ toast('👁️ Solo lectura: esta acción es solo para editores','err'); return false; }
+      return f.apply(this, arguments);
+    };
+  });
+})();
 
 /* ================= Init ================= */
 if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{ navigator.serviceWorker.register('sw.js').catch(()=>{}); });
 }
 function arrancarApp(){
+  aplicarModoSesion();
   render();
   setInterval(()=>{ refrescarBalanceSiVisible(); actualizarAlarmaBalance(); }, 60000);
   updateConnStatus();
