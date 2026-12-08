@@ -302,6 +302,7 @@ const CFG_DEFAULT = {
   montoMaxNoSocio: 500,
   moraDiaria: 0.25,
   desgravamenPorMes: 0.25,
+  desgravamenDesde: '2026-03-01', // el fondo de desgravamen aplica solo a créditos desembolsados desde esta fecha
   tasaAhorro: 3,        // % anual
   ahorroMinimo: 100,
   ahorroPlazoMinMeses: 12,
@@ -556,6 +557,15 @@ const DESTINOS = { productivo:'Actividad productiva', consumo:'Consumo', estudia
 function textoDestino(c){ return DESTINOS[c && c.destino] || 'Consumo'; }
 function esEstudiantil(c){ return !!c && c.destino==='estudiantil'; }
 function sumarMeses(fechaISO, meses){ const d = new Date(fechaISO+'T00:00:00'); d.setMonth(d.getMonth()+meses); return localISO(d); }
+/* ---- Fondo de desgravamen: solo grava a créditos desembolsados desde la fecha de inicio (marzo 2026) ---- */
+function creditoGravaDesgravamen(c){
+  if(c.sinDesgravamen===true) return false;   // marcado manualmente: no grava
+  if(c.sinDesgravamen===false) return true;   // marcado manualmente: sí grava
+  const desde = DB.config.desgravamenDesde; if(!desde) return true;
+  const f = c.fechaDesembolso || c.fechaAprobacion || c.fechaSolicitud || todayISO();
+  return String(f).slice(0,10) >= desde;
+}
+function aporteDesgravamenCredito(c){ return creditoGravaDesgravamen(c) ? round2((Number(DB.config.desgravamenPorMes)||0) * mesesTotalesCredito(c)) : 0; }
 function mesesTotalesCredito(c){
   const m = Number(c.plazoMeses)||0;
   return (c.modalidad==='gracia') ? m + (Number(c.mesesGracia)||0) : m;
@@ -1812,6 +1822,7 @@ function openCreditoHistoricoForm(){
         <div class="field"><label>Plazo (meses) *</label><input type="number" min="1" max="60" name="plazoMeses" required value="12"></div>
         <div class="field"><label>Tasa de interes anual (%)</label><input type="number" step="0.1" name="tasaInteres" id="credHistTasa" value="${DB.config.tasaSocio}"></div>
         <div class="field"><label>Cuotas ya pagadas</label><input type="number" min="0" name="cuotasPagadas" value="0"></div>
+        <div class="field"><label>Fondo de desgravamen</label><select name="desgrav"><option value="auto">Automático (según la fecha de desembolso)</option><option value="no">No grava (administración anterior)</option><option value="si">Sí grava</option></select><div class="hint">El fondo aplica desde ${fmtDate(DB.config.desgravamenDesde||'2026-03-01')}.</div></div>
         <div class="field"><label>Forma de calculo de mora</label>
           <select name="modoMora">
             <option value="porCuota">Por cada cuota mensual vencida</option>
@@ -1835,7 +1846,8 @@ function openCreditoHistoricoForm(){
     nuevo.tabla = generarTablaCredito(nuevo, nuevo.fechaDesembolso);
     const nPagadas = Math.min(Number(d.cuotasPagadas)||0, nuevo.tabla.length);
     for(let i=0;i<nPagadas;i++){ nuevo.tabla[i].pagado = true; nuevo.tabla[i].fechaPago = nuevo.tabla[i].fechaVenc; }
-    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * mesesTotalesCredito(nuevo));
+    nuevo.sinDesgravamen = d.desgrav==='no' ? true : (d.desgrav==='si' ? false : undefined);
+    const aporteDesgravamen = aporteDesgravamenCredito(nuevo);
     registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito histórico #${nuevo.numero}`, nuevo.solicitanteId);
     nuevo.aporteDesgravamen = aporteDesgravamen;
     DB.creditos.push(nuevo); saveDB();
@@ -1866,6 +1878,7 @@ function openCreditoDetalle(id){
     </div>
     <p><strong>Plazo:</strong> ${c.plazoMeses} meses &nbsp; <strong>Tasa:</strong> ${c.tasaInteres}% anual &nbsp; <strong>Destino:</strong> ${textoDestino(c)}</p>
     <p><strong>Forma de pago:</strong> ${esc(textoModalidad(c))}</p>
+    ${(c.estado==='desembolsado'||c.estado==='cancelado'||c.estado==='novado')?`<p><strong>Fondo de desgravamen:</strong> ${creditoGravaDesgravamen(c)?`✔ Grava — aporte ${fmt(c.aporteDesgravamen||0)}`:`✖ No grava${c.sinDesgravamen===true?'':' (anterior al '+fmtDate(DB.config.desgravamenDesde)+')'}`} <button class="btn btn-sm btn-ghost solo-editor" onclick="closeModal();cambiarDesgravamenManual('${c.id}')">Cambiar</button></p>`:''}
     ${marcaDetalleHTML(c)}
     <p><strong>Garante:</strong> ${esc(c.garante||'No aplica')} &nbsp; <strong>Conyuge:</strong> ${esc(c.conyuge||'-')}</p>
     <p><strong>Estado:</strong> ${estadoBadge(c.estado, sem)} ${c.estado==='desembolsado'?semaforoDot(sem):''}</p>
@@ -2012,7 +2025,7 @@ function desembolsarCredito(id){
     c.fechaDesembolso = d.fechaDesembolso;
     c.tabla = generarTablaCredito(c, c.fechaDesembolso);
     c.estado = 'desembolsado';
-    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * mesesTotalesCredito(c));
+    const aporteDesgravamen = aporteDesgravamenCredito(c);
     registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito #${c.numero}`, c.solicitanteId);
     c.aporteDesgravamen = aporteDesgravamen;
     saveDB(); toast('Credito desembolsado - tabla de amortizacion generada');
@@ -2070,7 +2083,7 @@ function abrirNovacion(credId){
       fechaDesembolso:d.fechaDesembolso, estado:'desembolsado', pagosRegistrados:[], novacionDe: c.id
     };
     nuevo.tabla = generarTablaCredito(nuevo, nuevo.fechaDesembolso);
-    const aporteDesgravamen = round2(DB.config.desgravamenPorMes * mesesTotalesCredito(nuevo));
+    const aporteDesgravamen = aporteDesgravamenCredito(nuevo);
     registrarMovimientoFondo('desgravamen','ingreso', aporteDesgravamen, `Aporte por desembolso de crédito #${nuevo.numero} (Novación del #${c.numero})`, nuevo.solicitanteId);
     nuevo.aporteDesgravamen = aporteDesgravamen;
     DB.creditos.push(nuevo);
@@ -2423,6 +2436,7 @@ function renderTarjetaFondo(key, label){
       <button class="btn btn-danger btn-sm" onclick="registrarEgresoFondo('${key}')">− Registrar egreso</button>
       ${FONDOS_CORREGIBLES.includes(key)?`<button class="btn btn-gold btn-sm solo-editor" onclick="corregirSaldoFondo('${key}')">✏️ Corregir saldo</button>`:''}
       ${FONDOS_CERO.includes(key)?`<button class="btn btn-ghost btn-sm solo-editor" onclick="reiniciarFondoACero('${key}')">0️⃣ Dejar en cero</button>`:''}
+      ${key==='desgravamen'?`<button class="btn btn-gold btn-sm solo-editor" onclick="openAplicarInicioDesgravamen()">📅 Créditos anteriores a ${fmtDate(DB.config.desgravamenDesde||'2026-03-01')}${creditosAnterioresAlFondo().length?` (${creditosAnterioresAlFondo().length})`:''}</button>`:''}
     </div>
     ${renderResumenFondoPorSocio(movs, key)}
     <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Socio</th><th>Concepto</th><th>Monto</th><th></th></tr></thead><tbody>
@@ -3201,6 +3215,51 @@ function clasificarOrigenFondo(m){
   if(/^Saldo inicial/i.test(c)) return 'Saldo inicial / ajuste de conciliación';
   return 'Otros ingresos';
 }
+// Aporte de desgravamen que hoy tiene el fondo por un crédito (suma de sus ingresos).
+function aporteEnFondoDeCredito(c){
+  return round2((DB.fondosMovimientos||[]).filter(m=>m.tipo==='ingreso' && creditoDeAporteDesgravamen(m)===c).reduce((a,m)=>a+m.monto,0));
+}
+function aplicarDesgravamenCredito(c, grava){
+  DB.fondosMovimientos = (DB.fondosMovimientos||[]).filter(m=>!(m.tipo==='ingreso' && creditoDeAporteDesgravamen(m)===c));
+  c.aporteDesgravamen = 0;
+  if(grava){
+    c.sinDesgravamen = false;
+    const ap = aporteDesgravamenCredito(c);
+    c.aporteDesgravamen = ap;
+    registrarMovimientoFondo('desgravamen','ingreso', ap, `Aporte por desembolso de crédito #${c.numero}`, c.solicitanteId, {fecha: c.fechaDesembolso || todayISO()});
+  } else { c.sinDesgravamen = true; }
+  sincronizarSaldosFondos(DB);
+}
+function cambiarDesgravamenManual(id){
+  const c = DB.creditos.find(x=>x.id===id); if(!c) return;
+  const grava = creditoGravaDesgravamen(c);
+  const msg = grava
+    ? `¿Marcar el crédito #${c.numero} como que NO grava el fondo de desgravamen? Se quitarán ${fmt(aporteEnFondoDeCredito(c))} del fondo.`
+    : `¿Marcar el crédito #${c.numero} como que SÍ grava el fondo de desgravamen? Se sumarán ${fmt(round2((Number(DB.config.desgravamenPorMes)||0)*mesesTotalesCredito(c)))} al fondo.`;
+  if(!confirm(msg)) return;
+  aplicarDesgravamenCredito(c, !grava);
+  saveDB(); toast('Fondo de desgravamen actualizado'); render(); setTimeout(()=>openCreditoDetalle(id),50);
+}
+function creditosAnterioresAlFondo(){
+  const d = DB.config.desgravamenDesde; if(!d) return [];
+  return DB.creditos.filter(c=>c.fechaDesembolso && c.fechaDesembolso < d && c.sinDesgravamen!==false && (aporteEnFondoDeCredito(c)>0 || (Number(c.aporteDesgravamen)||0)>0));
+}
+function openAplicarInicioDesgravamen(){
+  const d = DB.config.desgravamenDesde || '2026-03-01';
+  const lista = creditosAnterioresAlFondo();
+  if(!lista.length){ showModal('Fondo de desgravamen', `Todos los créditos anteriores al ${fmtDate(d)} ya están marcados como que no gravan el fondo.`, '', null, true); return; }
+  const quitar = sumar(lista.map(c=>aporteEnFondoDeCredito(c)));
+  const saldo = round2(DB.fondos.desgravamen||0);
+  showModal('Fondo de desgravamen: créditos anteriores', `El fondo aplica desde el ${fmtDate(d)}. Estos créditos son anteriores (administración anterior) y no deben aportar al fondo.`, `
+    <div class="table-wrap" style="max-height:34vh;overflow:auto;margin-bottom:12px"><table><thead><tr><th>Crédito</th><th>Socio</th><th>Desembolso</th><th>Aporte en el fondo</th></tr></thead><tbody>
+      ${lista.map(c=>{ const so = socioById(c.solicitanteId); return `<tr><td>#${c.numero}</td><td>${esc(so?so.nombres:'—')}</td><td>${fmtDate(c.fechaDesembolso)}</td><td>${fmt(aporteEnFondoDeCredito(c))}</td></tr>`; }).join('')}
+    </tbody></table></div>
+    <div class="helptext">Saldo actual del fondo: <strong>${fmt(saldo)}</strong> − aportes de estos créditos <strong>${fmt(quitar)}</strong> = quedará en <strong>${fmt(round2(saldo-quitar))}</strong>.</div>
+    <div class="hint">Revise que el resultado sea el valor que usted espera. Si no, cierre esta ventana y no se cambiará nada.</div>`, ()=>{
+    lista.forEach(c=>aplicarDesgravamenCredito(c, false));
+    saveDB(); toast(`${lista.length} crédito(s) marcados como que no gravan el fondo`); render(); return true;
+  });
+}
 function openFondoDetalle(key, foco){
   const movs = (DB.fondosMovimientos||[]).filter(m=>m.fondo===key).sort((a,b)=>(b.fecha+b.id).localeCompare(a.fecha+a.id));
   const ing = movs.filter(m=>m.tipo==='ingreso'), egr = movs.filter(m=>m.tipo==='egreso');
@@ -3396,7 +3455,8 @@ function diagnosticoCheck(c){
     Object.keys(porCred).forEach(n=>{ if(!existentes.has(n)) filas.push(`Ingreso de ${fmt(porCred[n])} del crédito #${n}, que ya no existe`); });
     const otros = round2(movs.filter(m=>m.fondo==='desgravamen' && m.tipo==='ingreso' && !/^Aporte por desembolso/i.test(m.concepto||'')).reduce((a,m)=>a+m.monto,0));
     return { detalle: (filas.length ? '<ul style="margin:4px 0 4px 18px;padding:0">'+filas.map(f=>`<li>${f}</li>`).join('')+'</ul>' : `Los aportes de los créditos coinciden con el fondo; revise los otros ingresos manuales (${fmt(otros)}) y los egresos.`),
-      accion:'Vaya a Fondos → Fondo de Desgravamen y, con ✏️, corrija el ingreso para que sea igual al valor del crédito (o elimínelo con 🗑️ si fue un error). Si el saldo correcto es otro, use "Corregir saldo".' };
+      accion:'Vaya a Fondos → Fondo de Desgravamen y, con ✏️, corrija el ingreso para que sea igual al valor del crédito (o elimínelo con 🗑️ si fue un error). Si el saldo correcto es otro, use "Corregir saldo".'+(creditosAnterioresAlFondo().length?` Además hay ${creditosAnterioresAlFondo().length} crédito(s) anteriores al ${fmtDate(DB.config.desgravamenDesde)} que no deberían aportar: pulse "Revisar créditos anteriores".`:''),
+      boton: creditosAnterioresAlFondo().length ? `<button class="btn btn-sm btn-gold" onclick="closeModal();goTab('fondos');openAplicarInicioDesgravamen()">Revisar créditos anteriores</button>` : '' };
   }
   if(c.id==='mora'){
     const filas = [];
@@ -3704,6 +3764,7 @@ function renderConfig(main){
         <div class="field"><label>Monto máximo socios (US$)</label><input type="number" step="1" name="montoMaxSocio" value="${c.montoMaxSocio}"></div>
         <div class="field"><label>Monto máximo clientes (US$)</label><input type="number" step="1" name="montoMaxNoSocio" value="${c.montoMaxNoSocio}"></div>
         <div class="field"><label>Mora diaria (US$/día)</label><input type="number" step="0.01" name="moraDiaria" value="${c.moraDiaria}"></div>
+        <div class="field"><label>Fondo de desgravamen aplica desde</label><input type="date" name="desgravamenDesde" value="${c.desgravamenDesde||'2026-03-01'}"><div class="hint">Los créditos desembolsados antes de esta fecha (administración anterior) no aportan al fondo.</div></div>
         <div class="field"><label>Desgravamen por mes de plazo (US$)</label><input type="number" step="0.01" name="desgravamenPorMes" value="${c.desgravamenPorMes}"></div>
       </div>
       <div class="leaf-divider"></div>
@@ -4466,12 +4527,15 @@ function corregirFechasFuturas(){
 function mostrarAvisosInicio(){
   const cambios = window._avisoFondos || []; window._avisoFondos = [];
   const futuras = puedeEditar() ? fechasFuturasLista() : [];
-  if(!cambios.length && !futuras.length) return;
+  const anteriores = puedeEditar() ? creditosAnterioresAlFondo() : [];
+  if(!cambios.length && !futuras.length && !anteriores.length) return;
   let html = '';
   if(cambios.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>Fondos corregidos automáticamente.</strong> El saldo guardado no coincidía con la suma de sus movimientos (ingresos − egresos). Ahora el saldo es siempre esa suma:<ul style="margin:6px 0 0 18px;padding:0">${cambios.map(c=>`<li>${FONDO_NOMBRES[c.fondo]}: estaba en ${fmt(c.antes)} → ahora ${fmt(c.despues)}</li>`).join('')}</ul>
     <div style="font-size:12px;margin-top:6px">Si el valor correcto fuera otro, vaya a Fondos y use "Corregir saldo" o corrija el movimiento con ✏️.</div></div>`;
   if(futuras.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>Hay ${futuras.length} registro(s) con fecha posterior a hoy (${fmtDate(todayISO())}).</strong> Suele pasar con registros hechos en la noche con la versión anterior de la app, que tomaba la fecha del día siguiente.
     <div style="margin-top:8px"><button class="btn btn-gold btn-sm" onclick="corregirFechasFuturas()">Corregir esas fechas a hoy</button></div></div>`;
+  if(anteriores.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>${anteriores.length} crédito(s) anteriores al ${fmtDate(DB.config.desgravamenDesde)} están aportando al fondo de desgravamen.</strong> El fondo aplica solo desde esa fecha.
+    <div style="margin-top:8px"><button class="btn btn-gold btn-sm" onclick="closeModal();goTab('fondos');openAplicarInicioDesgravamen()">Revisar y corregir</button></div></div>`;
   showModal('Revisión al abrir la app', 'Se encontraron datos que conviene corregir.', html, null, true);
 }
 function arrancarApp(){
