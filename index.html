@@ -369,6 +369,18 @@ function sincronizarAportesDesgravamen(db){
   });
   return cambios;
 }
+// Un crédito con todas sus cuotas pagadas pasa a "cancelado" (terminado de pagar), también los registrados como históricos.
+function normalizarEstadosCreditos(db){
+  let n = 0;
+  (db.creditos||[]).forEach(c=>{
+    if(c.estado==='desembolsado' && c.tabla && c.tabla.length && c.tabla.every(t=>t.pagado)){
+      c.estado = 'cancelado';
+      if(!c.fechaCancelacion) c.fechaCancelacion = (c.tabla||[]).reduce((m,t)=>(t.fechaPago && t.fechaPago>m)?t.fechaPago:m,'') || localISO();
+      n++;
+    }
+  });
+  return n;
+}
 function uid(prefix){ return prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
 // Fecha de HOY según el reloj del dispositivo (hora local). Antes se usaba UTC y, después de las 19:00 en Ecuador, ya marcaba el día siguiente.
 function localISO(d){ d = d || new Date(); const z = n=>String(n).padStart(2,'0'); return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate()); }
@@ -429,6 +441,7 @@ function saveDB(sinMarcarModificacion){
   if(!sinMarcarModificacion && !puedeEditar()){ revertirPorLectura(); return; }
   if(Array.isArray(DB.socios)) DB.socios.sort(cmpSocios);
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
+  normalizarEstadosCreditos(DB);
   { const _ap = sincronizarAportesDesgravamen(DB); if(_ap.length) window._avisoAportes = (window._avisoAportes||[]).concat(_ap); }
   sincronizarSaldosFondos(DB);
   localStorage.setItem(DB_KEY, JSON.stringify(DB));
@@ -450,6 +463,7 @@ const TABS = [
   {id:'aportes', label:'Aportes de Capital', icon:'🪙'},
   {id:'ahorros', label:'Ahorros', icon:'💧'},
   {id:'creditos', label:'Créditos', icon:'🌱'},
+  {id:'historial', label:'Historial de créditos', icon:'🗂️'},
   {id:'multas', label:'Multas y Asambleas', icon:'⚖️'},
   {id:'whatsapp', label:'Mensajes WhatsApp', icon:'💬'},
   {id:'archivo', label:'Reglamento y Actas', icon:'📚'},
@@ -883,6 +897,7 @@ function render(){
     aportes: renderAportes,
     ahorros: renderAhorros,
     creditos: renderCreditos,
+    historial: renderHistorialCreditos,
     multas: renderMultas,
     fondos: renderFondos,
     mora: renderMoraCobrada,
@@ -1186,6 +1201,7 @@ function openSocioDetalle(id){
       </div>
       <div style="display:flex;gap:8px">
         <button class="btn btn-ghost btn-sm" onclick="closeModal();openSocioForm(socioById('${s.id}'))">Editar</button>
+        <button class="btn btn-gold btn-sm" onclick="closeModal();window._histQ=socioById('${s.id}').nombres;window._histFiltro='todos';goTab('historial')">🗂️ Historial de créditos</button>
         <button class="btn btn-gold btn-sm" onclick="closeModal();genFichaIngreso('${s.id}')">📄 Ficha de ingreso</button>
         <button class="btn btn-gold btn-sm" onclick="closeModal();genCertificadoAporte('${s.id}')">📄 Certificado de aporte</button>
       </div>
@@ -1690,11 +1706,66 @@ function genComprobanteAhorro(movId){
 }
 
 /* ================= CRÉDITOS ================= */
+/* ================= HISTORIAL DE CRÉDITOS (por socio): terminados de pagar, vigentes y novados ================= */
+function creditoFechaFin(c){
+  if(c.fechaCancelacion) return c.fechaCancelacion;
+  if(c.estado==='novado' && c.fechaNovacion) return c.fechaNovacion;
+  return (c.tabla||[]).reduce((m,t)=>(t.fechaPago && t.fechaPago>m)?t.fechaPago:m,'');
+}
+function moraPagadaCredito(c){ return round2((c.historialMora||[]).filter(h=>h.tipo==='cobro').reduce((a,h)=>a+Number(h.monto),0)); }
+function estadoHistorialCredito(c){
+  if(c.estado==='cancelado'){ const m = totalMoraCredito(c); return m>0.005 ? {k:'terminado', txt:`Pagado — queda mora ${fmt(m)}`, cls:'warn'} : {k:'terminado', txt:'✔ Pagado completo', cls:'ok'}; }
+  if(c.estado==='novado') return {k:'novado', txt:'Novado (renovado)', cls:'info'};
+  return creditoEnMora(c) ? {k:'vigente', txt:'Vigente — en mora', cls:'bad'} : {k:'vigente', txt:'Vigente', cls:'info'};
+}
+function renderHistorialCreditos(main){
+  main.innerHTML = `
+    <div class="topbar"><div><h2>Historial de créditos</h2><p class="desc">Todos los créditos entregados a cada socio: los que ya terminó de pagar (capital, interés y mora), los novados y los vigentes.</p></div></div>
+    <div id="histResumen"></div>
+    <div class="pill-nav" id="histPills">
+      ${[['todos','Todos'],['terminado','Terminados de pagar'],['vigente','Vigentes'],['novado','Novados']].map(([k,l])=>`<button data-k="${k}" class="${(window._histFiltro||'todos')===k?'active':''}" onclick="window._histFiltro='${k}';renderHistorialCreditos(document.getElementById('mainContent'))">${l}</button>`).join('')}
+    </div>
+    <div class="searchbar"><input id="histSearch" placeholder="Buscar socio por apellido, nombre o cédula..." value="${esc(window._histQ||'')}" oninput="window._histQ=this.value;renderHistorialLista()"></div>
+    <div id="histLista"></div>`;
+  renderHistorialLista();
+}
+function renderHistorialLista(){
+  const wrap = document.getElementById('histLista'); if(!wrap) return;
+  const filtro = window._histFiltro || 'todos'; const q = window._histQ || '';
+  const entregados = DB.creditos.filter(c=>['desembolsado','cancelado','novado'].includes(c.estado));
+  const items = entregados.map(c=>({c, est:estadoHistorialCredito(c)})).filter(x=>filtro==='todos' || x.est.k===filtro);
+  const porSocio = {};
+  items.forEach(x=>{ const so = socioById(x.c.solicitanteId); if(!so || !buscaCoincide(so, q)) return; (porSocio[so.id] = porSocio[so.id] || {so, lista:[]}).lista.push(x); });
+  const grupos = Object.values(porSocio).sort((a,b)=>cmpSocios(a.so,b.so));
+  // resumen (de los créditos terminados de pagar)
+  const term = entregados.filter(c=>c.estado==='cancelado');
+  const rs = document.getElementById('histResumen');
+  if(rs) rs.innerHTML = `<div class="grid grid-4" style="margin-bottom:14px">
+    <div class="stat-card"><div class="lbl">Créditos terminados de pagar</div><div class="val">${term.length}</div><div class="sub">de ${entregados.length} entregados</div></div>
+    <div class="stat-card"><div class="lbl">Capital devuelto (terminados)</div><div class="val" style="font-size:20px">${fmt(sumar(term.map(c=>capitalPagadoCredito(c))))}</div></div>
+    <div class="stat-card"><div class="lbl">Interés pagado (terminados)</div><div class="val" style="font-size:20px">${fmt(sumar(term.map(c=>round2(totalPagadoCredito(c)-capitalPagadoCredito(c)))))}</div></div>
+    <div class="stat-card"><div class="lbl">Mora pagada (terminados)</div><div class="val" style="font-size:20px">${fmt(sumar(term.map(c=>moraPagadaCredito(c))))}</div></div>
+  </div>`;
+  if(!grupos.length){ wrap.innerHTML = '<div class="empty"><div class="big">Sin resultados</div>No hay créditos con ese filtro.</div>'; return; }
+  const abrir = grupos.length<=3 || q.trim()!=='';
+  wrap.innerHTML = grupos.map(g=>{
+    const lista = g.lista.slice().sort((a,b)=>String(b.c.fechaDesembolso||'').localeCompare(String(a.c.fechaDesembolso||'')));
+    const ntermin = lista.filter(x=>x.c.estado==='cancelado').length;
+    return `<details class="card" style="margin-bottom:10px;padding:10px 14px" ${abrir?'open':''}>
+      <summary style="cursor:pointer;font-size:14px"><strong>${esc(g.so.nombres)}</strong> — ${lista.length} crédito${lista.length===1?'':'s'}${ntermin?` · <span class="badge ok">${ntermin} terminado${ntermin===1?'':'s'} de pagar</span>`:''}</summary>
+      <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>N°</th><th>Desembolso</th><th>Monto</th><th>Plazo</th><th>Capital pagado</th><th>Interés pagado</th><th>Mora pagada</th><th>Terminó de pagar</th><th>Estado</th><th></th></tr></thead><tbody>
+        ${lista.map(({c,est})=>{ const cap = capitalPagadoCredito(c); const inte = round2(totalPagadoCredito(c)-cap);
+          return `<tr><td>#${c.numero}</td><td>${fmtDate(c.fechaDesembolso)}</td><td>${fmt(c.monto)}</td><td>${c.plazoMeses} m</td><td>${fmt(cap)}</td><td>${fmt(inte)}</td><td>${fmt(moraPagadaCredito(c))}</td><td>${c.estado==='cancelado'||c.estado==='novado'?fmtDate(creditoFechaFin(c)):'—'}</td><td><span class="badge ${est.cls}">${est.txt}</span></td><td><button class="btn btn-sm btn-ghost" onclick="openCreditoDetalle('${c.id}')">Ver</button></td></tr>`; }).join('')}
+      </tbody></table></div>
+    </details>`;
+  }).join('');
+}
 function renderCreditos(main){
   main.innerHTML = `
     <div class="topbar">
       <div><h2>Creditos</h2><p class="desc">Solicitud -> aprobacion del Comite de Credito -> desembolso -> seguimiento de pagos y mora.</p></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-ghost" onclick="window._histQ='';window._histFiltro='todos';goTab('historial')">🗂️ Historial de créditos</button>
         <button class="btn btn-ghost" onclick="openCreditoHistoricoForm()">+ Credito anterior (historico)</button>
         <button class="btn btn-primary" onclick="openCreditoForm()">+ Nueva solicitud</button>
       </div>
@@ -2080,7 +2151,7 @@ function registrarPagoCuota(credId, numero){
   c.pagosRegistrados.push({fecha:todayISO(), cuota:numero, capital:capitalAbonado, interes:interesAbonado, mora:0, total:monto, parcial: cuota.abonado < cuota.cuota - 0.01});
   const completada = cuota.abonado >= cuota.cuota - 0.01;
   if(completada){ cuota.pagado = true; cuota.fechaPago = todayISO(); }
-  if(c.tabla.every(t=>t.pagado)) c.estado = 'cancelado';
+  if(c.tabla.every(t=>t.pagado)){ c.estado = 'cancelado'; c.fechaCancelacion = c.fechaCancelacion || todayISO(); }
   saveDB(); toast(completada ? 'Cuota pagada por completo' : 'Abono parcial registrado'); openCreditoDetalle(credId);
 }
 
