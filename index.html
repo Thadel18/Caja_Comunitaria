@@ -2314,6 +2314,23 @@ function fondoMovSocio(m){
 }
 /* ---- Corrección de fondos (social y riesgos): editar o eliminar movimientos y corregir el saldo ---- */
 const FONDOS_EDITABLES = ['social','riesgos'];
+const FONDOS_CORREGIBLES = ['social','riesgos','desgravamen'];
+// Lo que el fondo de desgravamen debería tener según los créditos: aportes descontados − lo gastado (sin reversiones ni ajustes).
+function desgravamenSegunCreditos(){
+  const aportes = round2(DB.creditos.reduce((a,c)=>a+(Number(c.aporteDesgravamen)||0),0));
+  const egr = round2((DB.fondosMovimientos||[]).filter(m=>m.fondo==='desgravamen' && m.tipo==='egreso' && !/^(Reversi|Saldo inicial)/i.test(m.concepto||'')).reduce((a,m)=>a+m.monto,0));
+  return { aportes, egr, total: round2(aportes-egr) };
+}
+function reiniciarFondoACero(key){
+  if(!FONDOS_EDITABLES.includes(key)) return;
+  const n = (DB.fondosMovimientos||[]).filter(m=>m.fondo===key).length;
+  if(!confirm(`¿Dejar el ${FONDO_NOMBRES[key]} en CERO?\n\nSe borrarán sus ${n} movimiento(s) y el saldo quedará en US$ 0,00. Desde ese momento se registra todo de nuevo. Se recomienda descargar un respaldo antes.`)) return;
+  DB.fondosMovimientos = (DB.fondosMovimientos||[]).filter(m=>m.fondo!==key);
+  DB.fondos[key] = 0;
+  // las moras ya cobradas dejan de contar para este fondo (su 25% se había borrado)
+  DB.creditos.forEach(c=>(c.historialMora||[]).forEach(h=>{ if(h.tipo==='cobro') h['fuera_'+key] = true; }));
+  saveDB(); toast(`${FONDO_NOMBRES[key]} en cero`); refrescarTrasFondo();
+}
 function fondoMovBotones(key, m){
   if(!FONDOS_EDITABLES.includes(key)) return '';
   return `<button class="btn btn-sm btn-ghost" title="Corregir este movimiento" onclick="editarMovimientoFondo('${m.id}')">✏️</button> <button class="btn btn-sm btn-danger" title="Eliminar este movimiento" onclick="eliminarMovimientoFondo('${m.id}')">🗑️</button>`;
@@ -2353,6 +2370,7 @@ function corregirSaldoFondo(key){
   showModal(`Corregir saldo — ${FONDO_NOMBRES[key]}`, `Saldo actual: ${fmt(actual)}. Escriba el valor correcto; la diferencia queda registrada como ajuste.`, `
     <form id="fmSaldoForm">
       <div class="field"><label>Saldo correcto (US$)</label><input type="number" step="0.01" name="saldo" required value="${actual}"></div>
+      ${key==='desgravamen'?(()=>{ const g = desgravamenSegunCreditos(); return `<div class="helptext">Según los créditos: aportes descontados ${fmt(g.aportes)} − gastado ${fmt(g.egr)} = <strong>${fmt(g.total)}</strong>.</div>`; })():''}
       <div class="field"><label>Motivo del ajuste</label><input name="motivo" placeholder="Ej: se quitó un valor de ejemplo"></div>
     </form>`, ()=>{
     const d = Object.fromEntries(new FormData(document.getElementById('fmSaldoForm')).entries());
@@ -2377,7 +2395,8 @@ function renderTarjetaFondo(key, label){
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
       <button class="btn btn-danger btn-sm" onclick="registrarEgresoFondo('${key}')">− Registrar egreso</button>
-      ${FONDOS_EDITABLES.includes(key)?`<button class="btn btn-gold btn-sm solo-editor" onclick="corregirSaldoFondo('${key}')">✏️ Corregir saldo</button>`:''}
+      ${FONDOS_CORREGIBLES.includes(key)?`<button class="btn btn-gold btn-sm solo-editor" onclick="corregirSaldoFondo('${key}')">✏️ Corregir saldo</button>`:''}
+      ${FONDOS_EDITABLES.includes(key)?`<button class="btn btn-ghost btn-sm solo-editor" onclick="reiniciarFondoACero('${key}')">0️⃣ Dejar en cero</button>`:''}
     </div>
     ${renderResumenFondoPorSocio(movs)}
     <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Socio</th><th>Concepto</th><th>Monto</th><th></th></tr></thead><tbody>
@@ -3183,7 +3202,7 @@ function fondoDetalleTab(t){
 /* ================= MORA COBRADA: total y reparto del reglamento (50% / 25% / 25%) ================= */
 function moraCobrosLista(){
   const out = [];
-  DB.creditos.forEach(c=>(c.historialMora||[]).forEach(h=>{ if(h.tipo==='cobro') out.push({fecha:h.fecha, monto:Number(h.monto)||0, credito:c, socio:socioById(c.solicitanteId)}); }));
+  DB.creditos.forEach(c=>(c.historialMora||[]).forEach(h=>{ if(h.tipo==='cobro') out.push({fecha:h.fecha, monto:Number(h.monto)||0, credito:c, socio:socioById(c.solicitanteId), h}); }));
   return out.sort((a,b)=>b.fecha.localeCompare(a.fecha));
 }
 function repartoMora(total){
@@ -3215,8 +3234,8 @@ function renderMoraCobrada(main){
     <h3 style="margin:6px 0 10px">Reparto del reglamento</h3>
     <div class="grid grid-3" style="margin-bottom:10px">
       <div class="stat-card"><div class="lbl">50% · Para capitalizar</div><div class="val">${fmt(r.cap)}</div><div class="sub">Se suma al capital al cierre del año calendario${sel!=='todos'?' '+sel:''}</div></div>
-      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('social','ing')"><div class="lbl">25% · Fondo Social</div><div class="val">${fmt(r.soc)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('social'))} ${cuadra(regFondo('social'),r.soc)?'✔':'⚠️'} · <strong>ver →</strong></div></div>
-      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('riesgos','ing')"><div class="lbl">25% · Gestión de Riesgos</div><div class="val">${fmt(r.rie)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('riesgos'))} ${cuadra(regFondo('riesgos'),r.rie)?'✔':'⚠️'} · <strong>ver →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('social','ing')"><div class="lbl">25% · Fondo Social</div><div class="val">${fmt(r.soc)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('social'))} ${cuadra(regFondo('social'),round2(sumar(lista.filter(x=>!(x.h&&x.h.fuera_social)).map(x=>x.monto))*0.25))?'✔':'⚠️'} · <strong>ver →</strong></div></div>
+      <div class="stat-card" style="cursor:pointer" onclick="openFondoDetalle('riesgos','ing')"><div class="lbl">25% · Gestión de Riesgos</div><div class="val">${fmt(r.rie)}</div><div class="sub">Registrado en el fondo: ${fmt(regFondo('riesgos'))} ${cuadra(regFondo('riesgos'),round2(sumar(lista.filter(x=>!(x.h&&x.h.fuera_riesgos)).map(x=>x.monto))*0.25))?'✔':'⚠️'} · <strong>ver →</strong></div></div>
     </div>
     <div class="card" style="margin-bottom:14px">
       <h4 style="margin:0 0 8px">🌱 Fondo de capitalización de moras (50%)</h4>
@@ -3296,12 +3315,17 @@ function revisarBalance(){
   });
   const aportes = round2(DB.creditos.reduce((a,c)=>a+(Number(c.aporteDesgravamen)||0),0));
   const egrDesg = round2(movs.filter(m=>m.fondo==='desgravamen' && m.tipo==='egreso' && !/^(Reversi|Saldo inicial)/i.test(m.concepto||'')).reduce((a,m)=>a+m.monto,0));
-  checks.push({id:'desgravamen', titulo:'Fondo de Desgravamen: debe igualar los aportes descontados en los créditos menos lo gastado', esperado:round2(aportes-egrDesg), actual:round2(DB.fondos.desgravamen||0), ok:Math.abs((aportes-egrDesg)-(DB.fondos.desgravamen||0))<tol});
+  // Esperado = aportes descontados en los créditos + otros ingresos manuales/ajustes − egresos (sin las reversiones, cuyo aporte ya salió de los créditos).
+  const otrosIngDesg = round2(movs.filter(m=>m.fondo==='desgravamen' && m.tipo==='ingreso' && !/^Aporte por desembolso/i.test(m.concepto||'')).reduce((a,m)=>a+m.monto,0));
+  const egrDesgTodos = round2(movs.filter(m=>m.fondo==='desgravamen' && m.tipo==='egreso' && !/^Reversi/i.test(m.concepto||'')).reduce((a,m)=>a+m.monto,0));
+  const espDesg = round2(aportes + otrosIngDesg - egrDesgTodos);
+  checks.push({id:'desgravamen', titulo:'Fondo de Desgravamen: debe igualar los aportes descontados en los créditos, más otros ingresos o ajustes, menos lo gastado', esperado:espDesg, actual:round2(DB.fondos.desgravamen||0), ok:Math.abs(espDesg-(DB.fondos.desgravamen||0))<tol});
   const cobros = moraCobrosLista(); const moraTot = sumar(cobros.map(x=>x.monto));
   const ledg = k => sumar(movs.filter(m=>m.fondo===k && m.tipo==='ingreso' && /^Distribución de mora/i.test(m.concepto||'')).map(m=>m.monto));
   const tolM = tol + 0.006*cobros.length;
-  const ok25 = Math.abs(ledg('social') - moraTot*0.25) <= tolM && Math.abs(ledg('riesgos') - moraTot*0.25) <= tolM;
-  checks.push({id:'mora', titulo:'Reparto de la mora: 25% al Fondo Social y 25% al de Gestión de Riesgos', esperado:round2(moraTot*0.25), actual:`Social ${fmt(ledg('social'))} · Riesgos ${fmt(ledg('riesgos'))}`, ok:ok25});
+  const expF = k => sumar(cobros.filter(x=>!(x.h && x.h['fuera_'+k])).map(x=>x.monto))*0.25;
+  const ok25 = Math.abs(ledg('social') - expF('social')) <= tolM && Math.abs(ledg('riesgos') - expF('riesgos')) <= tolM;
+  checks.push({id:'mora', titulo:'Reparto de la mora: 25% al Fondo Social y 25% al de Gestión de Riesgos', esperado:`Social ${fmt(round2(expF('social')))} · Riesgos ${fmt(round2(expF('riesgos')))}`, actual:`Social ${fmt(ledg('social'))} · Riesgos ${fmt(ledg('riesgos'))}`, ok:ok25});
   const malAhorro = DB.ahorros.filter(a=>{ const ms = DB.movAhorros.filter(m=>m.ahorroId===a.id); if(!ms.length) return false;
     const net = ms.reduce((x,m)=>x+(m.tipo==='retiro'?-Number(m.monto):Number(m.monto)),0); return Math.abs(a.saldo-net)>tol; });
   checks.push({id:'ahorros', titulo:'Cuentas de ahorro: el saldo debe igualar los movimientos', esperado:'Saldo = depósitos − retiros + intereses', actual: malAhorro.length ? `${malAhorro.length} cuenta(s) con diferencia: ${malAhorro.map(a=>{const so=socioById(a.socioId); return so?so.nombres:'—';}).join(', ')}` : 'Todas cuadran', ok:malAhorro.length===0});
@@ -4119,6 +4143,18 @@ function aplicarModoSesion(){
       : '';
   }
 }
+function botonSoloLecturaHTML(){
+  if((DB.config||{}).lecturaLibre===false) return '';
+  return `<div style="margin-top:16px;border-top:1px solid var(--borde);padding-top:14px">
+    <button type="button" class="btn btn-gold" style="width:100%;justify-content:center" onclick="entrarSoloLectura()">👁️ Entrar solo para ver (socios)</button>
+    <div style="font-size:12px;color:var(--tinta-suave);margin-top:6px">Sin usuario ni contraseña. Podrá consultar la información, pero no modificarla.</div>
+  </div>`;
+}
+function entrarSoloLectura(){ iniciarSesion({ usuario:'Socio (consulta)', rol:'lector' }); }
+function alternarLecturaLibre(chk){
+  DB.config.lecturaLibre = !!chk.checked; saveDB();
+  toast(chk.checked ? 'Los socios pueden entrar solo para ver' : 'Los socios ya no pueden entrar sin usuario');
+}
 function iniciarSeguridad(){
   const users = DB.usuarios||[];
   const legacy = loadAuth();
@@ -4139,6 +4175,7 @@ function mostrarPantallaConfigurarAcceso(){
       <div class="field"><label>Repetir contraseña</label><input type="password" name="pass2" required minlength="4" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="new-password"></div>
       <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;margin-top:6px">Crear acceso y continuar</button>
     </form>
+    ${botonSoloLecturaHTML()}
     <p style="margin-top:14px"><button class="btn btn-ghost btn-sm" onclick="omitirConfiguracionAcceso()">Configurar después</button></p>
   `;
   document.getElementById('authOverlay').style.display = 'flex';
@@ -4169,6 +4206,7 @@ function mostrarPantallaLogin(legacy){
       <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;margin-top:6px">Ingresar</button>
       <p id="loginError" style="color:var(--rojo);font-size:12.5px;margin-top:10px;display:none">Usuario o contraseña incorrectos.</p>
     </form>
+    ${botonSoloLecturaHTML()}
     <p style="margin-top:14px"><button class="btn btn-ghost btn-sm" onclick="olvidoContrasena()">¿Olvidó su contraseña?</button></p>
   `;
   document.getElementById('authOverlay').style.display = 'flex';
@@ -4216,6 +4254,7 @@ function renderSeguridadCard(){
       <p style="font-size:13.5px;color:var(--tinta-suave)">Hasta <strong>${MAX_EDITORES} editores</strong> pueden registrar y modificar datos (hoy: ${ed} de ${MAX_EDITORES}). Los demás usuarios entran en <strong>solo lectura</strong>: ven toda la información, pero no pueden cambiarla.</p>
       <div class="table-wrap" style="margin-bottom:10px"><table><thead><tr><th>Usuario</th><th>Permiso</th><th class="solo-editor"></th></tr></thead><tbody>${filas}</tbody></table></div>
       <button class="btn btn-gold btn-sm solo-editor" onclick="openUsuarioForm()">+ Agregar usuario</button>
+      <label class="solo-editor" style="display:block;font-size:13px;margin-top:10px"><input type="checkbox" style="width:auto;display:inline-block;margin-right:6px" ${DB.config.lecturaLibre===false?'':'checked'} onchange="alternarLecturaLibre(this)">Mostrar en la pantalla de ingreso el botón "Entrar solo para ver" (socios sin usuario)</label>
       <div class="hint" style="margin-top:8px">Para que los usuarios funcionen en todos los celulares, un editor debe usar "Subir" en la pestaña Google Sheets y en los otros dispositivos "Traer". Es una protección para evitar cambios por error; no reemplaza la seguridad de un servidor.</div>
     ` : `
       <p style="font-size:13.5px;color:var(--tinta-suave)">Todavía no hay usuarios: cualquiera que abra la app puede modificar datos. Cree el primer usuario (será editor) para activar el control de acceso.</p>
@@ -4280,7 +4319,7 @@ function cambiarCredencialesAcceso(){ openUsuarioForm(); }
     if(puedeEditar()) return _prompt(m, v);
     toast('👁️ Solo lectura: no puede modificar datos','err'); return null;
   };
-  ['sincronizarGoogleSheets','restaurarRespaldo','reiniciarDatosOperativos','guardarConfigSheets'].forEach(n=>{
+  ['sincronizarGoogleSheets','restaurarRespaldo','reiniciarDatosOperativos'].forEach(n=>{
     const f = window[n]; if(typeof f!=='function') return;
     window[n] = function(){
       if(!puedeEditar()){ toast('👁️ Solo lectura: esta acción es solo para editores','err'); return false; }
