@@ -329,8 +329,21 @@ const CFG_DEFAULT = {
   ultimoRespaldoLocal: ''
 };
 
+// El saldo de cada fondo SIEMPRE es la suma de sus movimientos (ingresos − egresos). Así no puede quedar un saldo distinto al detalle.
+function sincronizarSaldosFondos(db){
+  const cambios = [];
+  db.fondos = db.fondos || {social:0, desgravamen:0, riesgos:0};
+  ['social','desgravamen','riesgos'].forEach(k=>{
+    const neto = round2((db.fondosMovimientos||[]).filter(m=>m.fondo===k).reduce((a,m)=>a+(m.tipo==='egreso'?-Number(m.monto):Number(m.monto)),0));
+    const act = round2(db.fondos[k]||0);
+    if(Math.abs(neto-act) >= 0.005){ cambios.push({fondo:k, antes:act, despues:neto}); db.fondos[k] = neto; }
+  });
+  return cambios;
+}
 function uid(prefix){ return prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
-function todayISO(){ return new Date().toISOString().slice(0,10); }
+// Fecha de HOY según el reloj del dispositivo (hora local). Antes se usaba UTC y, después de las 19:00 en Ecuador, ya marcaba el día siguiente.
+function localISO(d){ d = d || new Date(); const z = n=>String(n).padStart(2,'0'); return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate()); }
+function todayISO(){ return localISO(); }
 function fmt(n){ return 'US$ ' + (Number(n)||0).toLocaleString('es-EC',{minimumFractionDigits:2,maximumFractionDigits:2}); }
 function fmtDate(d){ if(!d) return '—'; const dt=new Date(d+'T00:00:00'); return dt.toLocaleDateString('es-EC',{day:'2-digit',month:'2-digit',year:'numeric'}); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
@@ -369,6 +382,7 @@ function loadDB(){
       parsed.waLog = Array.isArray(parsed.waLog) ? parsed.waLog : [];
       parsed.asambleas = Array.isArray(parsed.asambleas) ? parsed.asambleas : [];
       parsed.usuarios = Array.isArray(parsed.usuarios) ? parsed.usuarios : [];
+      { const _c = sincronizarSaldosFondos(parsed); if(_c.length) window._avisoFondos = (window._avisoFondos||[]).concat(_c); }
       parsed.capitalizacionesMora = Array.isArray(parsed.capitalizacionesMora) ? parsed.capitalizacionesMora : [];
       parsed.socios.sort(cmpSocios);
       parsed.ultimaModificacion = parsed.ultimaModificacion || new Date().toISOString();
@@ -386,6 +400,7 @@ function saveDB(sinMarcarModificacion){
   if(!sinMarcarModificacion && !puedeEditar()){ revertirPorLectura(); return; }
   if(Array.isArray(DB.socios)) DB.socios.sort(cmpSocios);
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
+  sincronizarSaldosFondos(DB);
   localStorage.setItem(DB_KEY, JSON.stringify(DB));
   const t = document.getElementById('lastSaveTxt');
   if(t) t.textContent = 'Guardado ' + new Date().toLocaleTimeString('es-EC',{hour:'2-digit',minute:'2-digit'});
@@ -476,7 +491,7 @@ function calcularAmortizacion(monto, tasaAnualPct, plazoMeses, fechaInicioISO){
     const venc = new Date(fInicio); venc.setMonth(venc.getMonth()+k);
     tabla.push({
       numero:k,
-      fechaVenc: venc.toISOString().slice(0,10),
+      fechaVenc: localISO(venc),
       cuota: round2(capital+interes),
       capital: round2(capital),
       interes: round2(interes),
@@ -540,7 +555,7 @@ const MODALIDADES = {
 const DESTINOS = { productivo:'Actividad productiva', consumo:'Consumo', estudiantil:'Estudiantil' };
 function textoDestino(c){ return DESTINOS[c && c.destino] || 'Consumo'; }
 function esEstudiantil(c){ return !!c && c.destino==='estudiantil'; }
-function sumarMeses(fechaISO, meses){ const d = new Date(fechaISO+'T00:00:00'); d.setMonth(d.getMonth()+meses); return d.toISOString().slice(0,10); }
+function sumarMeses(fechaISO, meses){ const d = new Date(fechaISO+'T00:00:00'); d.setMonth(d.getMonth()+meses); return localISO(d); }
 function mesesTotalesCredito(c){
   const m = Number(c.plazoMeses)||0;
   return (c.modalidad==='gracia') ? m + (Number(c.mesesGracia)||0) : m;
@@ -3356,7 +3371,76 @@ function revisarBalance(){
   checks.push({id:'saldo', titulo:'Saldo disponible para créditos: no puede ser negativo', esperado:'Mayor o igual a 0', actual:saldo, ok:saldo >= -0.005});
   const q = cuadreCapitalTotal();
   checks.push({id:'capital', titulo:'Capital total = créditos en movimiento + saldo disponible (con sus ajustes)', esperado:q.capTotal, actual:q.calculado, ok:Math.abs(q.diferencia)<tol});
+  checks.filter(c=>!c.ok).forEach(c=>{ try{ Object.assign(c, diagnosticoCheck(c)); }catch(e){} });
   return { checks, fallos: checks.filter(c=>!c.ok) };
+}
+/* ---- Diagnóstico: dónde está la falla y qué debe hacer la persona para corregirla ---- */
+function diagnosticoCheck(c){
+  const movs = DB.fondosMovimientos||[];
+  const num = x=>{ const mm = /#(\d+)/.exec(x||''); return mm ? mm[1] : null; };
+  if(/^fondo_/.test(c.id)){
+    const k = c.id.slice(6);
+    const ing = round2(movs.filter(m=>m.fondo===k && m.tipo==='ingreso').reduce((a,m)=>a+m.monto,0));
+    const egr = round2(movs.filter(m=>m.fondo===k && m.tipo==='egreso').reduce((a,m)=>a+m.monto,0));
+    return { detalle:`El saldo guardado (${fmt(DB.fondos[k]||0)}) no es igual a ingresos ${fmt(ing)} − egresos ${fmt(egr)} = ${fmt(round2(ing-egr))}.`,
+      accion:'Pulse "Cuadrar con los movimientos": el saldo pasa a ser igual a la suma del detalle (es lo recomendado). Si el saldo correcto fuera otro, vaya a Fondos y use "Corregir saldo".',
+      boton:`<button class="btn btn-sm btn-gold" onclick="cuadrarFondoConMovimientos()">Cuadrar con los movimientos</button>` };
+  }
+  if(c.id==='desgravamen'){
+    const porCred = {};
+    movs.filter(m=>m.fondo==='desgravamen' && m.tipo==='ingreso' && /^Aporte por desembolso/i.test(m.concepto||'')).forEach(m=>{ const n = num(m.concepto); if(n) porCred[n] = round2((porCred[n]||0)+m.monto); });
+    const filas = [];
+    DB.creditos.forEach(cr=>{ const enFondo = porCred[String(cr.numero)]||0, enCred = round2(Number(cr.aporteDesgravamen)||0);
+      if(Math.abs(enFondo-enCred)>=0.005){ const so = socioById(cr.solicitanteId); filas.push(`Crédito #${cr.numero} (${esc(so?so.nombres:'—')}): el crédito tiene ${fmt(enCred)} y el fondo registró ${fmt(enFondo)}`); } });
+    const existentes = new Set(DB.creditos.map(x=>String(x.numero)));
+    Object.keys(porCred).forEach(n=>{ if(!existentes.has(n)) filas.push(`Ingreso de ${fmt(porCred[n])} del crédito #${n}, que ya no existe`); });
+    const otros = round2(movs.filter(m=>m.fondo==='desgravamen' && m.tipo==='ingreso' && !/^Aporte por desembolso/i.test(m.concepto||'')).reduce((a,m)=>a+m.monto,0));
+    return { detalle: (filas.length ? '<ul style="margin:4px 0 4px 18px;padding:0">'+filas.map(f=>`<li>${f}</li>`).join('')+'</ul>' : `Los aportes de los créditos coinciden con el fondo; revise los otros ingresos manuales (${fmt(otros)}) y los egresos.`),
+      accion:'Vaya a Fondos → Fondo de Desgravamen y, con ✏️, corrija el ingreso para que sea igual al valor del crédito (o elimínelo con 🗑️ si fue un error). Si el saldo correcto es otro, use "Corregir saldo".' };
+  }
+  if(c.id==='mora'){
+    const filas = [];
+    DB.creditos.forEach(cr=>{
+      const cobrado = (cr.historialMora||[]).filter(h=>h.tipo==='cobro');
+      ['social','riesgos'].forEach(k=>{
+        const esp = round2(cobrado.filter(h=>!h['fuera_'+k]).reduce((a,h)=>a+Number(h.monto),0)*0.25);
+        const real = round2(movs.filter(m=>m.fondo===k && m.tipo==='ingreso' && /^Distribución de mora/i.test(m.concepto||'') && num(m.concepto)===String(cr.numero)).reduce((a,m)=>a+m.monto,0));
+        if(Math.abs(esp-real) > 0.011 + 0.006*cobrado.length){ const so = socioById(cr.solicitanteId); filas.push({k, cr, esp, real, txt:`Crédito #${cr.numero} (${esc(so?so.nombres:'—')}) — ${FONDO_NOMBRES[k]}: debería tener ${fmt(esp)} y tiene ${fmt(real)}`}); }
+      });
+    });
+    return { detalle: filas.length ? '<ul style="margin:4px 0 4px 18px;padding:0">'+filas.map(f=>`<li>${f.txt}</li>`).join('')+'</ul>' : 'No se encontró un crédito puntual con diferencia; revise el total de mora cobrada.',
+      accion:'Pulse "Reparar reparto de mora": agrega o quita en cada fondo solo la diferencia de esos créditos. También puede corregir el ingreso "Distribución de mora" con ✏️ en Fondos.',
+      boton: filas.length ? `<button class="btn btn-sm btn-gold" onclick="repararRepartoMora()">Reparar reparto de mora</button>` : '' };
+  }
+  if(c.id==='ahorros') return { detalle:esc(String(c.actual)), accion:'Abra la pestaña Ahorros, entre a esas cuentas y revise sus depósitos, retiros e intereses: el saldo debe ser depósitos − retiros + intereses. Corrija el movimiento que esté mal.' };
+  if(c.id==='creditos') return { detalle:esc(String(c.actual)), accion:'Abra la pestaña Créditos, entre al crédito indicado y revise las cuotas pagadas y abonos: lo cobrado debe coincidir con los pagos registrados.' };
+  if(c.id==='saldo') return { detalle:`El saldo disponible está en ${fmt(Number(c.actual)||0)} (negativo): se prestó más de lo que hay.`, accion:'Revise en Aportes de Capital que todos los aportes estén registrados, y en Configuración el "Ajuste manual" del saldo. Pulse en el botón SALDO del Panel para ver el desglose.' };
+  if(c.id==='capital') return { detalle:'El capital total no es igual a créditos en movimiento + saldo disponible.', accion:'En el Panel pulse "Capital total": ahí se ve cada partida. La diferencia suele venir de un aporte, un pago de crédito o un ajuste mal registrado; corríjalo en su pestaña.' };
+  return { detalle:'', accion:'Revise el registro relacionado y corríjalo.' };
+}
+function cuadrarFondoConMovimientos(){
+  const cambios = sincronizarSaldosFondos(DB);
+  saveDB(); closeModal(); actualizarAlarmaBalance();
+  toast(cambios.length ? 'Saldos cuadrados con los movimientos' : 'Los saldos ya coincidían'); render();
+}
+function repararRepartoMora(){
+  if(!confirm('Se registrará en cada fondo solo la diferencia de mora de los créditos indicados. ¿Continuar?')) return;
+  const num = x=>{ const mm = /#(\d+)/.exec(x||''); return mm ? mm[1] : null; };
+  let n = 0;
+  DB.creditos.forEach(cr=>{
+    const cobrado = (cr.historialMora||[]).filter(h=>h.tipo==='cobro');
+    ['social','riesgos'].forEach(k=>{
+      const esp = round2(cobrado.filter(h=>!h['fuera_'+k]).reduce((a,h)=>a+Number(h.monto),0)*0.25);
+      const real = round2((DB.fondosMovimientos||[]).filter(m=>m.fondo===k && m.tipo==='ingreso' && /^Distribución de mora/i.test(m.concepto||'') && num(m.concepto)===String(cr.numero)).reduce((a,m)=>a+m.monto,0));
+      const dif = round2(esp-real);
+      if(Math.abs(dif) > 0.011 + 0.006*cobrado.length){
+        if(dif>0) registrarMovimientoFondo(k,'ingreso',dif,`Distribución de mora cobrada — crédito #${cr.numero} (ajuste)`,cr.solicitanteId);
+        else registrarMovimientoFondo(k,'egreso',-dif,`Reversión de mora repartida de más — crédito #${cr.numero}`,cr.solicitanteId);
+        n++;
+      }
+    });
+  });
+  saveDB(); closeModal(); actualizarAlarmaBalance(); toast(n?`Reparto corregido (${n} ajuste(s))`:'No había diferencias para reparar'); render();
 }
 function actualizarAlarmaBalance(){
   let r; try{ r = revisarBalance(); }catch(e){ return; }
@@ -3369,11 +3453,12 @@ function actualizarAlarmaBalance(){
   const mob = document.getElementById('alarmaMobile'); if(mob) mob.style.display = on ? 'inline-block' : 'none';
 }
 function openAlarmaBalance(){
-  const r = window._alarma || revisarBalance();
+  const r = revisarBalance(); window._alarma = r;
   const val = v => typeof v==='number' ? fmt(v) : esc(String(v));
   showModal(r.fallos.length ? '🚨 El balance no cuadra' : '✅ El balance cuadra', 'Revisión automática de las cuentas de la caja. La alarma se apaga sola cuando todas las revisiones cuadran.', `
     <div class="table-wrap"><table><thead><tr><th></th><th>Revisión</th><th>Debería ser</th><th>Está en</th><th></th></tr></thead><tbody>
-      ${r.checks.map(c=>`<tr style="${c.ok?'':'background:#FBE9E5'}"><td>${c.ok?'✔':'✖'}</td><td style="font-size:12.5px">${esc(c.titulo)}</td><td style="font-size:12.5px">${val(c.esperado)}</td><td style="font-size:12.5px"><strong>${val(c.actual)}</strong></td>
+      ${r.checks.map(c=>(!c.ok && c.accion) ? `<tr style="background:#FBE9E5"><td>✖</td><td style="font-size:12.5px"><strong>${esc(c.titulo)}</strong><br><span style="font-size:12px">${c.detalle||''}</span></td><td style="font-size:12.5px">${val(c.esperado)}</td><td style="font-size:12.5px"><strong>${val(c.actual)}</strong></td><td>${(c.conciliar)?`<button class="btn btn-sm btn-ghost" onclick="conciliarFondo('${c.conciliar}')">Conciliar</button>`:''}</td></tr>
+        <tr style="background:#FFF6E0"><td></td><td colspan="4" style="font-size:12.5px">👉 <strong>Qué hacer:</strong> ${esc(c.accion)} ${c.boton||''}</td></tr>` : `<tr style="${c.ok?'':'background:#FBE9E5'}"><td>${c.ok?'✔':'✖'}</td><td style="font-size:12.5px">${esc(c.titulo)}</td><td style="font-size:12.5px">${val(c.esperado)}</td><td style="font-size:12.5px"><strong>${val(c.actual)}</strong></td>
         <td>${(!c.ok && c.conciliar)?`<button class="btn btn-sm btn-gold" onclick="conciliarFondo('${c.conciliar}')">Conciliar</button>`:''}</td></tr>`).join('')}
     </tbody></table></div>
     <p class="hint" style="margin-top:10px">"Conciliar" deja registrada la diferencia de un fondo como "saldo inicial / ajuste" para que el detalle del fondo coincida con su saldo. Úselo solo si la diferencia viene de datos anteriores; si no, revise el movimiento que falta.</p>
@@ -4351,9 +4436,48 @@ function cambiarCredencialesAcceso(){ openUsuarioForm(); }
 if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{ navigator.serviceWorker.register('sw.js').catch(()=>{}); });
 }
+function fechasFuturasLista(){
+  const hoy = todayISO(); const out = [];
+  const add = (obj, campo)=>{ if(obj && typeof obj[campo]==='string' && obj[campo].length>=10 && obj[campo].slice(0,10) > hoy) out.push({obj, campo}); };
+  (DB.fondosMovimientos||[]).forEach(m=>add(m,'fecha'));
+  (DB.movAhorros||[]).forEach(m=>add(m,'fecha'));
+  (DB.ahorros||[]).forEach(a=>add(a,'fechaApertura'));
+  (DB.multas||[]).forEach(m=>{ add(m,'fecha'); add(m,'fechaPago'); });
+  (DB.socios||[]).forEach(so=>{ add(so,'fechaIngreso'); (so.aportes||[]).forEach(a=>add(a,'fecha')); });
+  (DB.capitalComunitario||[]).forEach(t=>(t.aportes||[]).forEach(a=>add(a,'fecha')));
+  (DB.creditos||[]).forEach(c=>{
+    add(c,'fechaSolicitud'); add(c,'fechaAprobacion'); add(c,'fechaDesembolso');
+    (c.pagosRegistrados||[]).forEach(x=>add(x,'fecha')); (c.historialMora||[]).forEach(x=>add(x,'fecha')); (c.tabla||[]).forEach(t=>add(t,'fechaPago'));
+  });
+  return out;
+}
+function corregirFechasFuturas(){
+  const hoy = todayISO();
+  const lista = fechasFuturasLista();
+  lista.forEach(x=>{ x.obj[x.campo] = hoy; });
+  // si se movió la fecha de desembolso de un crédito, los vencimientos se recalculan desde la fecha correcta
+  DB.creditos.forEach(c=>{
+    if(c.fechaDesembolso === hoy && c.tabla && c.tabla.length && !c.historico){
+      try{ const nt = generarTablaCredito(c, c.fechaDesembolso); if(nt.length===c.tabla.length) nt.forEach((r,i)=>{ c.tabla[i].fechaVenc = r.fechaVenc; }); }catch(e){}
+    }
+  });
+  saveDB(); closeModal(); toast(`Fechas corregidas: ${lista.length} registro(s) pasaron a ${fmtDate(hoy)}`); render();
+}
+function mostrarAvisosInicio(){
+  const cambios = window._avisoFondos || []; window._avisoFondos = [];
+  const futuras = puedeEditar() ? fechasFuturasLista() : [];
+  if(!cambios.length && !futuras.length) return;
+  let html = '';
+  if(cambios.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>Fondos corregidos automáticamente.</strong> El saldo guardado no coincidía con la suma de sus movimientos (ingresos − egresos). Ahora el saldo es siempre esa suma:<ul style="margin:6px 0 0 18px;padding:0">${cambios.map(c=>`<li>${FONDO_NOMBRES[c.fondo]}: estaba en ${fmt(c.antes)} → ahora ${fmt(c.despues)}</li>`).join('')}</ul>
+    <div style="font-size:12px;margin-top:6px">Si el valor correcto fuera otro, vaya a Fondos y use "Corregir saldo" o corrija el movimiento con ✏️.</div></div>`;
+  if(futuras.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>Hay ${futuras.length} registro(s) con fecha posterior a hoy (${fmtDate(todayISO())}).</strong> Suele pasar con registros hechos en la noche con la versión anterior de la app, que tomaba la fecha del día siguiente.
+    <div style="margin-top:8px"><button class="btn btn-gold btn-sm" onclick="corregirFechasFuturas()">Corregir esas fechas a hoy</button></div></div>`;
+  showModal('Revisión al abrir la app', 'Se encontraron datos que conviene corregir.', html, null, true);
+}
 function arrancarApp(){
   aplicarModoSesion();
   render();
+  setTimeout(()=>{ try{ mostrarAvisosInicio(); }catch(e){} }, 400);
   setInterval(()=>{ refrescarBalanceSiVisible(); actualizarAlarmaBalance(); }, 60000);
   updateConnStatus();
   verificarRecordatorioRespaldo();
