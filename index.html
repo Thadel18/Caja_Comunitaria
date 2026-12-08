@@ -2313,7 +2313,8 @@ function fondoMovSocio(m){
   return '—';
 }
 /* ---- Corrección de fondos (social y riesgos): editar o eliminar movimientos y corregir el saldo ---- */
-const FONDOS_EDITABLES = ['social','riesgos'];
+const FONDOS_EDITABLES = ['social','riesgos','desgravamen']; // movimientos que se pueden corregir o eliminar
+const FONDOS_CERO = ['social','riesgos']; // fondos que se pueden dejar en cero
 const FONDOS_CORREGIBLES = ['social','riesgos','desgravamen'];
 // Lo que el fondo de desgravamen debería tener según los créditos: aportes descontados − lo gastado (sin reversiones ni ajustes).
 function desgravamenSegunCreditos(){
@@ -2322,7 +2323,7 @@ function desgravamenSegunCreditos(){
   return { aportes, egr, total: round2(aportes-egr) };
 }
 function reiniciarFondoACero(key){
-  if(!FONDOS_EDITABLES.includes(key)) return;
+  if(!FONDOS_CERO.includes(key)) return;
   const n = (DB.fondosMovimientos||[]).filter(m=>m.fondo===key).length;
   if(!confirm(`¿Dejar el ${FONDO_NOMBRES[key]} en CERO?\n\nSe borrarán sus ${n} movimiento(s) y el saldo quedará en US$ 0,00. Desde ese momento se registra todo de nuevo. Se recomienda descargar un respaldo antes.`)) return;
   DB.fondosMovimientos = (DB.fondosMovimientos||[]).filter(m=>m.fondo!==key);
@@ -2334,6 +2335,12 @@ function reiniciarFondoACero(key){
 function fondoMovBotones(key, m){
   if(!FONDOS_EDITABLES.includes(key)) return '';
   return `<button class="btn btn-sm btn-ghost" title="Corregir este movimiento" onclick="editarMovimientoFondo('${m.id}')">✏️</button> <button class="btn btn-sm btn-danger" title="Eliminar este movimiento" onclick="eliminarMovimientoFondo('${m.id}')">🗑️</button>`;
+}
+// Si el movimiento es el aporte de desgravamen descontado en un crédito, devuelve ese crédito (para mantener todo cuadrado).
+function creditoDeAporteDesgravamen(m){
+  if(!m || m.fondo!=='desgravamen' || !/^Aporte por desembolso/i.test(m.concepto||'')) return null;
+  const mm = /#(\d+)/.exec(m.concepto||''); if(!mm) return null;
+  return DB.creditos.find(c=>String(c.numero)===mm[1]) || null;
 }
 function efectoMovFondo(m){ return m.tipo==='egreso' ? -Number(m.monto) : Number(m.monto); }
 function refrescarTrasFondo(){ try{ render(); }catch(e){} }
@@ -2353,15 +2360,19 @@ function editarMovimientoFondo(id){
     const monto = round2(Math.abs(Number(d.monto)));
     if(isNaN(monto)){ toast('Monto inválido','err'); return false; }
     const antes = efectoMovFondo(m);
+    const credAp = creditoDeAporteDesgravamen(m);
     m.fecha = d.fecha || m.fecha; m.tipo = d.tipo==='egreso'?'egreso':'ingreso'; m.monto = monto; m.concepto = (d.concepto||'').trim();
     DB.fondos[m.fondo] = round2((DB.fondos[m.fondo]||0) - antes + efectoMovFondo(m));
+    if(credAp) credAp.aporteDesgravamen = (m.tipo==='ingreso') ? m.monto : 0;
     saveDB(); toast('Movimiento corregido'); refrescarTrasFondo(); return true;
   });
 }
 function eliminarMovimientoFondo(id){
   const m = (DB.fondosMovimientos||[]).find(x=>x.id===id); if(!m) return;
   if(!confirm(`¿Eliminar este movimiento de ${FONDO_NOMBRES[m.fondo]} por ${fmt(m.monto)}${m.concepto?' ('+m.concepto+')':''}?\n\nEl saldo del fondo se ajustará solo.`)) return;
+  const credAp = creditoDeAporteDesgravamen(m);
   DB.fondos[m.fondo] = round2((DB.fondos[m.fondo]||0) - efectoMovFondo(m));
+  if(credAp) credAp.aporteDesgravamen = 0;
   DB.fondosMovimientos = DB.fondosMovimientos.filter(x=>x.id!==id);
   saveDB(); toast('Movimiento eliminado'); refrescarTrasFondo();
 }
@@ -2396,21 +2407,29 @@ function renderTarjetaFondo(key, label){
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
       <button class="btn btn-danger btn-sm" onclick="registrarEgresoFondo('${key}')">− Registrar egreso</button>
       ${FONDOS_CORREGIBLES.includes(key)?`<button class="btn btn-gold btn-sm solo-editor" onclick="corregirSaldoFondo('${key}')">✏️ Corregir saldo</button>`:''}
-      ${FONDOS_EDITABLES.includes(key)?`<button class="btn btn-ghost btn-sm solo-editor" onclick="reiniciarFondoACero('${key}')">0️⃣ Dejar en cero</button>`:''}
+      ${FONDOS_CERO.includes(key)?`<button class="btn btn-ghost btn-sm solo-editor" onclick="reiniciarFondoACero('${key}')">0️⃣ Dejar en cero</button>`:''}
     </div>
-    ${renderResumenFondoPorSocio(movs)}
+    ${renderResumenFondoPorSocio(movs, key)}
     <div class="table-wrap" style="max-height:300px;overflow-y:auto"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Socio</th><th>Concepto</th><th>Monto</th><th></th></tr></thead><tbody>
       ${movs.slice(0,150).map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${m.tipo==='ingreso'?'Ingreso':'Egreso'}</td><td><strong>${esc(m.tipo==='ingreso'?fondoMovSocio(m):(fondoMovSocio(m)!=='—'?fondoMovSocio(m):''))}</strong></td><td style="font-size:11.5px">${esc(m.concepto||'')}</td><td>${m.tipo==='egreso'?'-':''}${fmt(m.monto)}</td><td style="white-space:nowrap" class="solo-editor">${fondoMovBotones(key,m)}</td></tr>`).join('') || '<tr><td colspan="6" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
     </tbody></table></div>
   </div>`;
 }
-function renderResumenFondoPorSocio(movs){
+function renderResumenFondoPorSocio(movs, key){
   const mapa = {};
-  movs.filter(m=>m.tipo==='ingreso').forEach(m=>{ const n = fondoMovSocio(m); if(n==='—') return; mapa[n] = round2((mapa[n]||0) + m.monto); });
-  const lista = Object.entries(mapa).sort((a,b)=>b[1]-a[1]);
+  movs.filter(m=>m.tipo==='ingreso').forEach(m=>{ const n = fondoMovSocio(m); if(n==='—') return; const o = mapa[n] || (mapa[n] = {total:0, items:[]}); o.total = round2(o.total + m.monto); o.items.push(m); });
+  const lista = Object.entries(mapa).sort((x,y)=>y[1].total-x[1].total);
   if(!lista.length) return '';
+  const edit = FONDOS_EDITABLES.includes(key);
   return `<details style="margin-bottom:10px"><summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--verde-800)">Ver ingresos agrupados por socio (${lista.length})</summary>
-    <div class="table-wrap" style="margin-top:8px;max-height:200px;overflow-y:auto"><table><thead><tr><th>Socio</th><th>Total que ingresó a este fondo</th></tr></thead><tbody>${lista.map(([n,v])=>`<tr><td>${esc(n)}</td><td>${fmt(v)}</td></tr>`).join('')}</tbody></table></div></details>`;
+    <div style="margin-top:8px;max-height:300px;overflow-y:auto">
+      ${lista.map(([n,o])=>`<details style="border:1px solid var(--borde);border-radius:8px;padding:6px 10px;margin-bottom:6px">
+        <summary style="cursor:pointer;font-size:13px"><strong>${esc(n)}</strong> — ${fmt(o.total)} <span style="color:var(--tinta-suave)">(${o.items.length} ingreso${o.items.length===1?'':'s'})</span></summary>
+        <div class="table-wrap" style="margin-top:6px"><table><thead><tr><th>Fecha</th><th>Concepto</th><th>Monto</th>${edit?'<th class="solo-editor"></th>':''}</tr></thead><tbody>
+          ${o.items.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td style="font-size:11.5px">${esc(m.concepto||'')}</td><td>${fmt(m.monto)}</td>${edit?`<td style="white-space:nowrap" class="solo-editor">${fondoMovBotones(key,m)}</td>`:''}</tr>`).join('')}
+        </tbody></table></div>
+      </details>`).join('')}
+    </div></details>`;
 }
 function renderRankingInteres(){
   const lista = rankingInteresPorSocio().slice(0,10);
@@ -3172,21 +3191,21 @@ function openFondoDetalle(key, foco){
   const ing = movs.filter(m=>m.tipo==='ingreso'), egr = movs.filter(m=>m.tipo==='egreso');
   const tIng = sumar(ing.map(m=>m.monto)), tEgr = sumar(egr.map(m=>m.monto));
   const grupos = {}; ing.forEach(m=>{ const o = clasificarOrigenFondo(m); (grupos[o] = grupos[o]||[]).push(m); });
-  const bloquesIng = Object.entries(grupos).map(([o,items])=>`<tr><th colspan="4" style="background:var(--verde-100)">${esc(o)} — total ${fmt(sumar(items.map(m=>m.monto)))}</th></tr>`
-    + items.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td><strong>${esc(fondoMovSocio(m))}</strong></td><td style="font-size:12px">${esc(m.concepto||'')}</td><td>${fmt(m.monto)}</td></tr>`).join('')).join('')
-    || '<tr><td colspan="4" style="color:var(--tinta-suave)">Todavía no hay ingresos registrados</td></tr>';
+  const bloquesIng = Object.entries(grupos).map(([o,items])=>`<tr><th colspan="5" style="background:var(--verde-100)">${esc(o)} — total ${fmt(sumar(items.map(m=>m.monto)))}</th></tr>`
+    + items.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td><strong>${esc(fondoMovSocio(m))}</strong></td><td style="font-size:12px">${esc(m.concepto||'')}</td><td>${fmt(m.monto)}</td><td style="white-space:nowrap" class="solo-editor">${fondoMovBotones(key,m)}</td></tr>`).join('')).join('')
+    || '<tr><td colspan="5" style="color:var(--tinta-suave)">Todavía no hay ingresos registrados</td></tr>';
   const filasEgr = egr.map(m=>{
     const socio = (m.socioId && fondoMovSocio(m)!=='—') ? fondoMovSocio(m) : '';
-    return `<tr><td>${fmtDate(m.fecha)}</td><td style="font-size:12.5px"><strong>${esc(m.concepto||'')}</strong></td><td>${esc(socio||m.beneficiario||'—')}${socio&&m.beneficiario?`<br><span style="font-size:11px">${esc(m.beneficiario)}</span>`:''}</td><td>${esc(m.ref||'—')}</td><td>${fmt(m.monto)}</td></tr>`;
-  }).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">Todavía no hay egresos registrados</td></tr>';
+    return `<tr><td>${fmtDate(m.fecha)}</td><td style="font-size:12.5px"><strong>${esc(m.concepto||'')}</strong></td><td>${esc(socio||m.beneficiario||'—')}${socio&&m.beneficiario?`<br><span style="font-size:11px">${esc(m.beneficiario)}</span>`:''}</td><td>${esc(m.ref||'—')}</td><td>${fmt(m.monto)}</td><td style="white-space:nowrap" class="solo-editor">${fondoMovBotones(key,m)}</td></tr>`;
+  }).join('') || '<tr><td colspan="6" style="color:var(--tinta-suave)">Todavía no hay egresos registrados</td></tr>';
   const egr1 = foco==='egr';
   showModal(FONDO_NOMBRES[key], `Saldo ${fmt(DB.fondos[key]||0)} = ingresos ${fmt(tIng)} − egresos ${fmt(tEgr)}`, `
     <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
       <button class="btn btn-sm ${egr1?'btn-ghost':'btn-primary'}" id="fdBtnIng" onclick="fondoDetalleTab('ing')">Ingresos: de dónde proviene el saldo (${fmt(tIng)})</button>
       <button class="btn btn-sm ${egr1?'btn-primary':'btn-ghost'}" id="fdBtnEgr" onclick="fondoDetalleTab('egr')">Egresos: en qué se gastó (${fmt(tEgr)})</button>
     </div>
-    <div id="fdIng" style="${egr1?'display:none':''}"><div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>Socio que pagó</th><th>Concepto</th><th>Monto</th></tr></thead><tbody>${bloquesIng}</tbody></table></div></div>
-    <div id="fdEgr" style="${egr1?'':'display:none'}"><div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>En qué se gastó</th><th>Beneficiario</th><th>Comprobante</th><th>Monto</th></tr></thead><tbody>${filasEgr}</tbody></table></div>
+    <div id="fdIng" style="${egr1?'display:none':''}"><div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>Socio que pagó</th><th>Concepto</th><th>Monto</th><th class="solo-editor"></th></tr></thead><tbody>${bloquesIng}</tbody></table></div></div>
+    <div id="fdEgr" style="${egr1?'':'display:none'}"><div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>En qué se gastó</th><th>Beneficiario</th><th>Comprobante</th><th>Monto</th><th class="solo-editor"></th></tr></thead><tbody>${filasEgr}</tbody></table></div>
       <div class="modal-actions" style="justify-content:flex-start"><button class="btn btn-danger btn-sm" onclick="closeModal();registrarEgresoFondo('${key}')">− Registrar egreso</button></div></div>
   `, null, true);
   document.getElementById('modalInner').style.maxWidth = '820px';
