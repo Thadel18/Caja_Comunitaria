@@ -341,6 +341,34 @@ function sincronizarSaldosFondos(db){
   });
   return cambios;
 }
+/* El aporte de desgravamen de cada crédito (el mismo valor que se descuenta y aparece en el Acta de entrega-recepción)
+   es la FUENTE: el fondo debe tener exactamente un ingreso por crédito con ese valor. Esta función lo mantiene siempre cuadrado. */
+function sincronizarAportesDesgravamen(db){
+  const cambios = [];
+  db.fondosMovimientos = db.fondosMovimientos || [];
+  const num = t=>{ const mm = /#(\d+)/.exec(t||''); return mm ? mm[1] : null; };
+  const esAporte = m=>m.fondo==='desgravamen' && m.tipo==='ingreso' && /^Aporte por desembolso/i.test(m.concepto||'');
+  const esRev = m=>m.fondo==='desgravamen' && m.tipo==='egreso' && /^Reversi[oó]n por eliminaci[oó]n/i.test(m.concepto||'');
+  const porNum = {}; (db.creditos||[]).forEach(c=>{ porNum[String(c.numero)] = c; });
+  const sobran = db.fondosMovimientos.filter(m=> esRev(m) || (esAporte(m) && !porNum[num(m.concepto)]));
+  if(sobran.length){
+    const efecto = round2(sobran.reduce((a,m)=>a+(m.tipo==='egreso'?-m.monto:m.monto),0));
+    db.fondosMovimientos = db.fondosMovimientos.filter(m=>!sobran.includes(m));
+    cambios.push({tipo:'limpieza', n:sobran.length, efecto});
+  }
+  (db.creditos||[]).forEach(c=>{
+    const n = String(c.numero);
+    const deseado = round2(Number(c.aporteDesgravamen)||0);
+    const movs = db.fondosMovimientos.filter(m=>esAporte(m) && num(m.concepto)===n);
+    const suma = round2(movs.reduce((a,m)=>a+m.monto,0));
+    if(Math.abs(suma-deseado) >= 0.005){
+      db.fondosMovimientos = db.fondosMovimientos.filter(m=>!movs.includes(m));
+      if(deseado>0) db.fondosMovimientos.push({id:uid('fm'), fondo:'desgravamen', tipo:'ingreso', monto:deseado, concepto:`Aporte por desembolso de crédito #${n}`, fecha:c.fechaDesembolso||todayISO(), socioId:c.solicitanteId||null});
+      cambios.push({tipo:'ajuste', numero:c.numero, solicitanteId:c.solicitanteId, antes:suma, despues:deseado});
+    }
+  });
+  return cambios;
+}
 function uid(prefix){ return prefix + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
 // Fecha de HOY según el reloj del dispositivo (hora local). Antes se usaba UTC y, después de las 19:00 en Ecuador, ya marcaba el día siguiente.
 function localISO(d){ d = d || new Date(); const z = n=>String(n).padStart(2,'0'); return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate()); }
@@ -401,6 +429,7 @@ function saveDB(sinMarcarModificacion){
   if(!sinMarcarModificacion && !puedeEditar()){ revertirPorLectura(); return; }
   if(Array.isArray(DB.socios)) DB.socios.sort(cmpSocios);
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
+  { const _ap = sincronizarAportesDesgravamen(DB); if(_ap.length) window._avisoAportes = (window._avisoAportes||[]).concat(_ap); }
   sincronizarSaldosFondos(DB);
   localStorage.setItem(DB_KEY, JSON.stringify(DB));
   const t = document.getElementById('lastSaveTxt');
@@ -4528,18 +4557,27 @@ function mostrarAvisosInicio(){
   const cambios = window._avisoFondos || []; window._avisoFondos = [];
   const futuras = puedeEditar() ? fechasFuturasLista() : [];
   const anteriores = puedeEditar() ? creditosAnterioresAlFondo() : [];
-  if(!cambios.length && !futuras.length && !anteriores.length) return;
+  const aportes = window._avisoAportes || []; window._avisoAportes = [];
+  if(!cambios.length && !futuras.length && !anteriores.length && !aportes.length) return;
   let html = '';
   if(cambios.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>Fondos corregidos automáticamente.</strong> El saldo guardado no coincidía con la suma de sus movimientos (ingresos − egresos). Ahora el saldo es siempre esa suma:<ul style="margin:6px 0 0 18px;padding:0">${cambios.map(c=>`<li>${FONDO_NOMBRES[c.fondo]}: estaba en ${fmt(c.antes)} → ahora ${fmt(c.despues)}</li>`).join('')}</ul>
     <div style="font-size:12px;margin-top:6px">Si el valor correcto fuera otro, vaya a Fondos y use "Corregir saldo" o corrija el movimiento con ✏️.</div></div>`;
   if(futuras.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>Hay ${futuras.length} registro(s) con fecha posterior a hoy (${fmtDate(todayISO())}).</strong> Suele pasar con registros hechos en la noche con la versión anterior de la app, que tomaba la fecha del día siguiente.
     <div style="margin-top:8px"><button class="btn btn-gold btn-sm" onclick="corregirFechasFuturas()">Corregir esas fechas a hoy</button></div></div>`;
+  if(aportes.length){
+    const aj = aportes.filter(a=>a.tipo==='ajuste'), lim = aportes.filter(a=>a.tipo==='limpieza');
+    html += `<div class="helptext" style="background:#E8F3EA"><strong>Fondo de desgravamen cuadrado con los créditos.</strong> El valor retenido en cada crédito (el mismo del Acta de entrega-recepción) es la base del fondo. Se corrigieron estos aportes:
+      <ul style="margin:6px 0 0 18px;padding:0;max-height:180px;overflow:auto">${aj.map(a=>{ const so = socioById(a.solicitanteId); return `<li>Crédito #${a.numero} (${esc(so?so.nombres:'—')}): en el fondo ${fmt(a.antes)} → ahora ${fmt(a.despues)}</li>`; }).join('')}
+      ${lim.map(l=>`<li>Se limpiaron ${l.n} movimiento(s) de créditos eliminados (efecto en el fondo: ${fmt(l.efecto)})</li>`).join('')}</ul>
+      <div style="margin-top:6px">Saldo del fondo de desgravamen ahora: <strong>${fmt(DB.fondos.desgravamen||0)}</strong></div></div>`;
+  }
   if(anteriores.length) html += `<div class="helptext" style="background:#FBEBD9"><strong>${anteriores.length} crédito(s) anteriores al ${fmtDate(DB.config.desgravamenDesde)} están aportando al fondo de desgravamen.</strong> El fondo aplica solo desde esa fecha.
     <div style="margin-top:8px"><button class="btn btn-gold btn-sm" onclick="closeModal();goTab('fondos');openAplicarInicioDesgravamen()">Revisar y corregir</button></div></div>`;
   showModal('Revisión al abrir la app', 'Se encontraron datos que conviene corregir.', html, null, true);
 }
 function arrancarApp(){
   aplicarModoSesion();
+  if(puedeEditar()){ try{ const _ap = sincronizarAportesDesgravamen(DB); if(_ap.length){ window._avisoAportes = (window._avisoAportes||[]).concat(_ap); saveDB(); } }catch(e){} }
   render();
   setTimeout(()=>{ try{ mostrarAvisosInicio(); }catch(e){} }, 400);
   setInterval(()=>{ refrescarBalanceSiVisible(); actualizarAlarmaBalance(); }, 60000);
