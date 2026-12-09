@@ -3,7 +3,7 @@
 // Cuando hay conexión, revisa en segundo plano si hay una versión nueva
 // del archivo y la guarda para la próxima vez que se abra la app.
 
-const CACHE_NAME = 'caja-osf-v19';
+const CACHE_NAME = 'caja-osf-v20';
 const ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,7 @@ const ASSETS = [
   './icon-192.png',
   './icon-512.png',
   './logo.png',
+  './logo-caja.png',
   './reglamento.pdf'
 ];
 

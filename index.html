@@ -219,6 +219,15 @@ textarea{resize:vertical;min-height:70px}
 @keyframes parpadeo{0%,100%{opacity:1}50%{opacity:.35}}
 .alarma-on{animation:parpadeo 1s infinite}
 body.solo-lectura .btn-danger, body.solo-lectura .solo-editor{display:none !important}
+#portalLector{position:fixed;inset:0;z-index:400;background:linear-gradient(180deg,var(--crema) 0%,var(--verde-100) 100%);overflow-y:auto;display:none}
+.portal-wrap{max-width:760px;margin:0 auto;padding:22px 16px 40px;text-align:center}
+.portal-logo{width:200px;max-width:60vw;height:auto;margin:6px auto 4px;display:block}
+.portal-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:26px 0 22px}
+.portal-btn{background:#fff;border:2px solid var(--verde-500);border-radius:18px;padding:22px 8px;cursor:pointer;font-weight:800;font-size:15px;color:var(--verde-900);display:flex;flex-direction:column;align-items:center;gap:8px;box-shadow:0 3px 10px rgba(0,0,0,.08);font-family:inherit}
+.portal-btn .pi{font-size:44px;line-height:1}
+.portal-btn:active{transform:scale(.97)}
+.portal-sub{text-align:left}
+@media(max-width:520px){.portal-grid{gap:8px}.portal-btn{font-size:13px;padding:16px 4px}.portal-btn .pi{font-size:34px}}
 #lecturaBanner{background:#3B7EA1;color:#fff;padding:9px 14px;text-align:center;font-size:13px;font-weight:700}
 </style>
 </head>
@@ -425,6 +434,7 @@ function loadDB(){
       parsed.usuarios = Array.isArray(parsed.usuarios) ? parsed.usuarios : [];
       { const _c = sincronizarSaldosFondos(parsed); if(_c.length) window._avisoFondos = (window._avisoFondos||[]).concat(_c); }
       parsed.capitalizacionesMora = Array.isArray(parsed.capitalizacionesMora) ? parsed.capitalizacionesMora : [];
+      try{ normalizarAhorros(parsed); }catch(e){ console.error('normalizarAhorros', e); }
       parsed.socios.sort(cmpSocios);
       parsed.ultimaModificacion = parsed.ultimaModificacion || new Date().toISOString();
       return parsed;
@@ -442,6 +452,7 @@ function saveDB(sinMarcarModificacion){
   if(Array.isArray(DB.socios)) DB.socios.sort(cmpSocios);
   if(!sinMarcarModificacion) DB.ultimaModificacion = new Date().toISOString();
   normalizarEstadosCreditos(DB);
+  try{ normalizarAhorros(DB); }catch(e){}
   { const _ap = sincronizarAportesDesgravamen(DB); if(_ap.length) window._avisoAportes = (window._avisoAportes||[]).concat(_ap); }
   sincronizarSaldosFondos(DB);
   localStorage.setItem(DB_KEY, JSON.stringify(DB));
@@ -1076,7 +1087,7 @@ function renderListaMora(){
 function renderUltimosMovimientos(){
   const items = [];
   DB.socios.forEach(s=>(s.aportes||[]).forEach(a=>items.push({fecha:a.fecha,txt:`Aporte de capital — ${s.nombres}`,monto:a.monto})));
-  DB.movAhorros.forEach(m=>{ const c=DB.ahorros.find(a=>a.id===m.ahorroId); const s=c?socioById(c.socioId):null; items.push({fecha:m.fecha, txt:`${m.tipo==='deposito'?'Depósito':(m.tipo==='retiro'?'Retiro':'Interés acreditado')} de ahorro — ${s?s.nombres:'—'}`, monto:m.monto}); });
+  DB.movAhorros.filter(m=>m.tipo!=='traspaso_sal'&&m.tipo!=='traspaso_ent').forEach(m=>{ const c=DB.ahorros.find(a=>a.id===m.ahorroId); const s=c?socioById(c.socioId):null; items.push({fecha:m.fecha, txt:`${m.tipo==='deposito'?'Depósito':(m.tipo==='retiro'?'Retiro':'Interés acreditado')} de ahorro — ${s?s.nombres:'—'}`, monto:m.monto}); });
   DB.creditos.forEach(c=>(c.pagosRegistrados||[]).forEach(p=>{ const s=socioById(c.solicitanteId); items.push({fecha:p.fecha, txt:`Pago de crédito — ${s?s.nombres:'—'}`, monto:p.total}); }));
   items.sort((a,b)=>b.fecha.localeCompare(a.fecha));
   const top = items.slice(0,8);
@@ -1246,19 +1257,27 @@ function renderAportes(main){
       <div class="stat-card"><div class="lbl">Capital social comunitario</div><div class="val">${fmt(totalCapitalComunitario())}</div><div class="sub">Tractor, caja antigua, proyectos...</div></div>
       <div class="stat-card"><div class="lbl">Capital total (socios + comunitario)</div><div class="val">${fmt(total+totalCapitalComunitario())}</div></div>
     </div>
-    <div class="table-wrap"><table><thead><tr><th>Socio</th><th>Aportado</th><th>Falta para la meta (${fmt(DB.config.aporteMaximo)})</th><th>Por rubro</th><th>Progreso</th><th></th></tr></thead><tbody>
-    ${sociosActivos().map(s=>{
+    <div class="searchbar"><input id="aportesSearch" placeholder="Buscar socio por apellido, nombre o número de cédula..." value="${esc(window._apQ||'')}" oninput="window._apQ=this.value;renderAportesTabla()"></div>
+    <div id="aportesTabla"></div>
+    ${renderCapitalComunitarioSeccion()}
+  `;
+  renderAportesTabla();
+}
+function renderAportesTabla(){
+  const wrap = document.getElementById('aportesTabla'); if(!wrap) return;
+  const q = window._apQ || '';
+  const lista = sociosActivos().filter(so=>buscaCoincide(so,q)).sort(cmpSocios);
+  wrap.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Socio</th><th>Aportado</th><th>Falta para la meta (${fmt(DB.config.aporteMaximo)})</th><th>Por rubro</th><th>Progreso</th><th></th></tr></thead><tbody>
+    ${lista.map(s=>{
       const t = totalAportesSocio(s); const pct = Math.min(100, Math.round(t/DB.config.aporteMaximo*100));
       const falta = Math.max(0, round2(DB.config.aporteMaximo - t));
       const rub = aportesPorRubro(s);
-      return `<tr><td>${esc(s.nombres)}</td><td>${fmt(t)}</td><td>${falta>0?fmt(falta):'<span class="badge ok">Meta cumplida</span>'}</td>
+      return `<tr><td>${esc(s.nombres)}<div style="font-size:11px;color:var(--tinta-suave)">${esc(s.cedula||'sin cédula')}</div></td><td>${fmt(t)}</td><td>${falta>0?fmt(falta):'<span class="badge ok">Meta cumplida</span>'}</td>
       <td style="font-size:12px">${rub.map(([r,v])=>`${esc(r)}: <strong>${fmt(v)}</strong>`).join('<br>') || '—'}</td>
       <td><div style="background:var(--crema-2);border-radius:6px;height:9px;width:120px;overflow:hidden"><div style="background:var(--verde-500);height:100%;width:${pct}%"></div></div><span style="font-size:11px;color:var(--tinta-suave)">${pct}%</span></td>
-      <td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="openAporteSocio('${s.id}')">Detalle</button> <button class="btn btn-sm btn-primary" onclick="openAporteForm('${s.id}')">+ Aporte</button></td></tr>`;
-    }).join('') || '<tr><td colspan="6" class="empty">No hay socios activos.</td></tr>'}
-    </tbody></table></div>
-    ${renderCapitalComunitarioSeccion()}
-  `;
+      <td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="openAporteSocio('${s.id}')">Detalle</button> <button class="btn btn-sm btn-primary solo-editor" onclick="openAporteForm('${s.id}')">+ Aporte</button></td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="empty">No hay socios que coincidan.</td></tr>'}
+    </tbody></table></div>`;
 }
 
 /* ---------- Capital social comunitario (tractor, caja antigua, ponedoras y otros) ---------- */
@@ -1399,9 +1418,68 @@ function capitalPrestadoPendiente(){
   return round2(DB.creditos.filter(c=>c.estado==='desembolsado').reduce((a,c)=>a+Math.max(0, c.monto - capitalPagadoCredito(c)),0));
 }
 function ahorroPlazoVigente(a){
-  const plazo = Number(a.plazoMeses)||0;
-  return plazo===0 || sumarMeses(a.fechaApertura, plazo) >= todayISO();
+  const fin = ahorroFin(a);
+  return !fin || fin >= todayISO();
 }
+/* ---- Cuenta única por socio: N° de cuenta = cédula; dentro van el ahorro voluntario y los ahorros fijos ---- */
+function ahorroFin(a){ if(a.fechaFin) return a.fechaFin; const p = Number(a.plazoMeses)||0; return p>0 ? sumarMeses(a.fechaApertura, p) : ''; }
+function mesesEntreFechas(a,b){ return Math.max(1, Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/86400000/30.4375)); }
+function numeroCuentaSocio(so){ return so && so.cedula ? String(so.cedula).trim() : ''; }
+function interesAcreditadoAhorro(a){ return round2((DB.movAhorros||[]).filter(m=>m.ahorroId===a.id && m.tipo==='interes').reduce((x,m)=>x+Number(m.monto),0)); }
+// Los fijos cumplidos pasan solos a voluntario y cada socio queda con UN solo rubro voluntario.
+function normalizarAhorros(db){
+  const hoy = todayISO(); let cambios = 0;
+  db.ahorros = db.ahorros||[]; db.movAhorros = db.movAhorros||[];
+  const quitar = new Set();
+  const mover = (desde, hacia)=>{ db.movAhorros.forEach(m=>{ if(m.ahorroId===desde.id) m.ahorroId = hacia.id; }); hacia.saldo = round2((Number(hacia.saldo)||0)+(Number(desde.saldo)||0)); if(desde.historialFijos&&desde.historialFijos.length) hacia.historialFijos = (hacia.historialFijos||[]).concat(desde.historialFijos); quitar.add(desde); };
+  db.ahorros.forEach(a=>{
+    if(a.tipo!=='plazo' || a.estado==='cerrado') return;
+    const fin = ahorroFin(a); if(!fin || fin >= hoy) return;
+    const interesAc = round2(db.movAhorros.filter(m=>m.ahorroId===a.id && m.tipo==='interes').reduce((x,m)=>x+Number(m.monto),0));
+    const capital = Math.max(0, round2((Number(a.saldo)||0)-interesAc));
+    const tasa = (Number(a.tasaInteres)||Number((db.config||{}).tasaAhorro)||0)/100;
+    const dias = Math.max(0, Math.round((new Date(fin+'T00:00:00')-new Date(a.fechaApertura+'T00:00:00'))/86400000));
+    const reg = { monto:capital, fechaInicio:a.fechaApertura, fechaFin:fin, interesEstimado:round2(capital*tasa*dias/365), interesAcreditado:interesAc, acreditado:false };
+    db.movAhorros.forEach(m=>{ if(m.ahorroId===a.id && !m.origenFijo) m.origenFijo = { fechaInicio:a.fechaApertura, fechaFin:fin }; });
+    const principal = db.ahorros.find(x=>x!==a && !quitar.has(x) && x.socioId===a.socioId && x.tipo!=='plazo' && x.estado!=='cerrado');
+    a.historialFijos = (a.historialFijos||[]).concat([reg]);
+    if(principal){ mover(a, principal); }
+    else { a.tipo = 'voluntario'; delete a.fechaFin; }
+    cambios++;
+  });
+  const por = {};
+  db.ahorros.forEach(a=>{ if(quitar.has(a) || a.tipo==='plazo' || a.estado==='cerrado') return; (por[a.socioId] = por[a.socioId]||[]).push(a); });
+  Object.values(por).forEach(l=>{ if(l.length<2) return; l.sort((x,y)=>String(x.fechaApertura).localeCompare(String(y.fechaApertura))); for(let k=1;k<l.length;k++){ mover(l[k], l[0]); cambios++; } });
+  if(quitar.size) db.ahorros = db.ahorros.filter(a=>!quitar.has(a));
+  return cambios;
+}
+function volPrincipal(socioId, crear, fecha){
+  let a = DB.ahorros.find(x=>x.socioId===socioId && x.tipo!=='plazo' && x.estado!=='cerrado');
+  if(!a && crear){ a = {id:uid('ah'), socioId, tipo:'voluntario', fechaApertura:fecha||todayISO(), plazoMeses:0, saldo:0, tasaInteres:DB.config.tasaAhorro, estado:'activa'}; DB.ahorros.push(a); }
+  return a;
+}
+function datosFijo(a){
+  const hoy = todayISO(); const fin = ahorroFin(a);
+  const interesAc = interesAcreditadoAhorro(a);
+  const capital = Math.max(0, round2((Number(a.saldo)||0)-interesAc));
+  const tasa = (Number(a.tasaInteres)||Number(DB.config.tasaAhorro)||0)/100;
+  const dias = Math.max(0, Math.floor((new Date(hoy+'T00:00:00')-new Date(a.fechaApertura+'T00:00:00'))/86400000));
+  const tope = fin ? Math.max(0, Math.round((new Date(fin+'T00:00:00')-new Date(a.fechaApertura+'T00:00:00'))/86400000)) : dias;
+  const diasRest = fin ? Math.round((new Date(fin+'T00:00:00')-new Date(hoy+'T00:00:00'))/86400000) : null;
+  return { a, fin, capital, interesAc, tasa:tasa*100, vigente:ahorroPlazoVigente(a), diasRest,
+    interesHoy: Math.max(round2(capital*tasa*Math.min(dias,tope)/365), interesAc),
+    interesVenc: Math.max(round2(capital*tasa*tope/365), interesAc) };
+}
+function resumenCuentaSocio(socioId){
+  const regs = DB.ahorros.filter(a=>a.socioId===socioId && a.estado!=='cerrado');
+  const vols = regs.filter(a=>a.tipo!=='plazo');
+  const fijos = regs.filter(a=>a.tipo==='plazo').map(datosFijo).sort((x,y)=>String(x.a.fechaApertura).localeCompare(String(y.a.fechaApertura)));
+  const volSaldo = sumar(vols.map(a=>a.saldo)), volInteres = sumar(vols.map(interesAcreditadoAhorro));
+  const fijoCapital = sumar(fijos.map(x=>x.capital)), fijoInteres = sumar(fijos.map(x=>x.interesHoy));
+  return { regs, vols, fijos, volSaldo, volInteres, volCapital: round2(volSaldo-volInteres), fijoCapital, fijoInteres, total: round2(volSaldo + sumar(fijos.map(x=>x.a.saldo))) };
+}
+const ETIQ_MOV_AHORRO = { deposito:'Depósito (ingreso)', retiro:'Retiro (egreso)', interes:'Interés acreditado', traspaso_sal:'Pasado a ahorro fijo', traspaso_ent:'Ingreso desde ahorro voluntario' };
+function ahorroMovNeto(m){ return (m.tipo==='retiro'||m.tipo==='traspaso_sal') ? -Number(m.monto) : Number(m.monto); }
 function ahorroPlazoParaCreditos(){
   return round2(DB.ahorros.filter(a=>a.tipo==='plazo' && a.estado!=='cerrado' && ahorroPlazoVigente(a)).reduce((acc,a)=>{
     const interes = DB.movAhorros.filter(m=>m.ahorroId===a.id && m.tipo==='interes').reduce((x,m)=>x+Number(m.monto),0);
@@ -1581,87 +1659,183 @@ function openAporteRubroMasivo(){
 }
 
 /* ================= AHORROS ================= */
+function sociosConCuenta(){ return [...new Set(DB.ahorros.filter(a=>a.estado!=='cerrado').map(a=>a.socioId))].map(socioById).filter(Boolean); }
 function renderAhorros(main){
+  const cuentas = sociosConCuenta().length;
+  const rv = totalAhorroPorTipo('voluntario'), rf = totalAhorroPorTipo('plazo');
   main.innerHTML = `
     <div class="topbar">
-      <div><h2>Ahorros</h2><p class="desc">Depósitos a plazo fijo y voluntarios. Interés ${DB.config.tasaAhorro}% anual (70% depositante / 30% caja — Art. 2).</p></div>
-      <button class="btn btn-primary" onclick="openAhorroForm()">+ Nueva cuenta</button>
+      <div><h2>Ahorros</h2><p class="desc">Una sola cuenta por socio (el número de cuenta es su cédula) con ahorro voluntario y ahorro fijo. Interés ${DB.config.tasaAhorro}% anual (70% depositante / 30% caja — Art. 2).</p></div>
+      <button class="btn btn-primary solo-editor" onclick="openAhorroForm()">+ Nueva cuenta / depósito</button>
     </div>
-    <div class="grid grid-4" style="margin-bottom:18px">
-      <div class="stat-card"><div class="lbl">Saldo total en ahorros</div><div class="val">${fmt(totalAhorros())}</div><div class="sub">${DB.ahorros.filter(a=>a.estado!=='cerrado').length} cuentas activas</div></div>
+    <div class="grid grid-4" style="margin-bottom:14px">
+      <div class="stat-card"><div class="lbl">Saldo total en ahorros</div><div class="val">${fmt(totalAhorros())}</div><div class="sub">${cuentas} cuenta(s) de socios</div></div>
       <div class="stat-card"><div class="lbl">Ingresos (depósitos)</div><div class="val">${fmt(totalMovAhorro('deposito'))}</div><div class="sub">Histórico acumulado</div></div>
       <div class="stat-card"><div class="lbl">Egresos (retiros)</div><div class="val">${fmt(totalMovAhorro('retiro'))}</div><div class="sub">Histórico acumulado</div></div>
       <div class="stat-card"><div class="lbl">Cartera de interés (ahorros)</div><div class="val">${fmt(totalMovAhorro('interes'))}</div><div class="sub">Interés acreditado a depositantes</div></div>
     </div>
+    <div class="grid grid-2" style="margin-bottom:16px">
+      <button class="btn btn-ghost" style="justify-content:space-between;padding:14px 16px;text-align:left" onclick="openAhorroResumenTipo('voluntario')"><span>💧 <strong>Ahorro voluntario</strong><br><span style="font-size:12px;font-weight:400">Ver capital total e interés ganado</span></span><strong>${fmt(rv)}</strong></button>
+      <button class="btn btn-ghost" style="justify-content:space-between;padding:14px 16px;text-align:left" onclick="openAhorroResumenTipo('fijo')"><span>🔒 <strong>Ahorro fijo</strong><br><span style="font-size:12px;font-weight:400">Ver capital total e interés ganado</span></span><strong>${fmt(rf)}</strong></button>
+    </div>
+    <div class="searchbar"><input id="ahorroSearch" placeholder="Buscar socio por apellido, nombre o número de cuenta (cédula)..." value="${esc(window._ahQ||'')}" oninput="window._ahQ=this.value;renderAhorrosTabla()"></div>
     <div id="ahorrosWrap"></div>
   `;
   renderAhorrosTabla();
 }
+function refrescarAhorrosSiVisible(){ if(typeof currentTab!=='undefined' && currentTab==='ahorros'){ try{ renderAhorros(document.getElementById('mainContent')); }catch(e){} } }
 function renderAhorrosTabla(){
   const wrap = document.getElementById('ahorrosWrap'); if(!wrap) return;
+  const q = window._ahQ || '';
+  const lista = sociosConCuenta().filter(so=>buscaCoincide(so,q)).sort(cmpSocios);
   if(!DB.ahorros.length){ wrap.innerHTML = `<div class="empty"><div class="big">💧</div>Todavía no hay cuentas de ahorro registradas.</div>`; return; }
-  wrap.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Socio</th><th>Tipo</th><th>Saldo</th><th>Depositado</th><th>Retirado</th><th>Apertura</th><th>Estado</th><th></th></tr></thead><tbody>
-  ${DB.ahorros.map(a=>{
-    const s = socioById(a.socioId);
-    const dep = DB.movAhorros.filter(m=>m.ahorroId===a.id&&m.tipo==='deposito').reduce((x,m)=>x+Number(m.monto),0);
-    const ret = DB.movAhorros.filter(m=>m.ahorroId===a.id&&m.tipo==='retiro').reduce((x,m)=>x+Number(m.monto),0);
-    return `<tr><td>${esc(s?s.nombres:'—')}</td><td>${a.tipo==='plazo'?'Plazo fijo':'Voluntario'}</td><td><strong>${fmt(a.saldo)}</strong></td><td>${fmt(dep)}</td><td>${fmt(ret)}</td><td>${fmtDate(a.fechaApertura)}</td>
-    <td>${a.estado==='cerrado'?'<span class="badge neutral">Cerrada</span>':'<span class="badge ok">Activa</span>'}</td>
-    <td><button class="btn btn-sm btn-ghost" onclick="openAhorroDetalle('${a.id}')">Ver</button></td></tr>`;
-  }).join('')}
+  wrap.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Socio</th><th>N° de cuenta</th><th>Ahorro voluntario</th><th>Ahorro fijo</th><th>Total</th><th></th></tr></thead><tbody>
+  ${lista.map(so=>{
+    const r = resumenCuentaSocio(so.id);
+    const fijoTxt = r.fijos.length ? `${fmt(r.fijoCapital)}<div style="font-size:11px;color:var(--tinta-suave)">${r.fijos.length} depósito(s)${r.fijos.some(x=>!x.vigente)?'':''}</div>` : '—';
+    return `<tr><td><strong>${esc(so.nombres)}</strong></td><td>${so.cedula?esc(so.cedula):'<span class="badge bad">sin cédula</span>'}</td><td>${fmt(r.volSaldo)}</td><td>${fijoTxt}</td><td><strong>${fmt(r.total)}</strong></td>
+    <td><button class="btn btn-sm btn-ghost" onclick="openCuentaAhorro('${so.id}')">Ver cuenta</button></td></tr>`;
+  }).join('') || '<tr><td colspan="6" class="empty">No hay cuentas que coincidan con la búsqueda.</td></tr>'}
   </tbody></table></div>`;
 }
-function openAhorroForm(){
+function openAhorroResumenTipo(tipo){
+  const socs = sociosConCuenta().sort(cmpSocios);
+  if(tipo==='voluntario'){
+    const filas = socs.map(so=>{ const r = resumenCuentaSocio(so.id); return {so, cap:r.volCapital, int:r.volInteres}; }).filter(x=>x.cap>0.004||x.int>0.004);
+    const capT = sumar(filas.map(x=>x.cap)), intT = sumar(filas.map(x=>x.int));
+    showModal('Ahorro voluntario — capital e interés', 'Capital depositado por cada socio y el interés ganado (acreditado) en su ahorro voluntario.', `
+      <div class="grid grid-2" style="margin-bottom:10px"><div class="stat-card"><div class="lbl">Capital total voluntario</div><div class="val" style="font-size:22px">${fmt(capT)}</div></div><div class="stat-card"><div class="lbl">Interés ganado total</div><div class="val" style="font-size:22px">${fmt(intT)}</div></div></div>
+      <div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Socio</th><th>N° cuenta</th><th>Capital</th><th>Interés ganado</th><th>Saldo</th></tr></thead><tbody>
+      ${filas.map(x=>`<tr><td>${esc(x.so.nombres)}</td><td>${esc(x.so.cedula||'—')}</td><td>${fmt(x.cap)}</td><td>${fmt(x.int)}</td><td><strong>${fmt(round2(x.cap+x.int))}</strong></td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">Sin ahorros voluntarios.</td></tr>'}
+      ${filas.length?`<tr><td colspan="2"><strong>Total</strong></td><td><strong>${fmt(capT)}</strong></td><td><strong>${fmt(intT)}</strong></td><td><strong>${fmt(round2(capT+intT))}</strong></td></tr>`:''}
+      </tbody></table></div>`, null, true);
+  } else {
+    const items = socs.flatMap(so=>resumenCuentaSocio(so.id).fijos.map(d=>({so, d})));
+    const capT = sumar(items.map(x=>x.d.capital)), intT = sumar(items.map(x=>x.d.interesHoy)), intV = sumar(items.map(x=>x.d.interesVenc));
+    showModal('Ahorro fijo — capital e interés', 'Capital de cada depósito a plazo fijo, con su fecha de depósito, fin del plazo e interés ganado a hoy.', `
+      <div class="grid grid-3" style="margin-bottom:10px"><div class="stat-card"><div class="lbl">Capital total fijo</div><div class="val" style="font-size:22px">${fmt(capT)}</div></div><div class="stat-card"><div class="lbl">Interés ganado a hoy</div><div class="val" style="font-size:22px">${fmt(intT)}</div></div><div class="stat-card"><div class="lbl">Interés al vencer los plazos</div><div class="val" style="font-size:22px">${fmt(intV)}</div></div></div>
+      <div class="table-wrap" style="max-height:48vh;overflow:auto"><table><thead><tr><th>Socio</th><th>N° cuenta</th><th>Depósito</th><th>Fin del plazo</th><th>Capital</th><th>Interés a hoy</th><th>Interés al vencer</th></tr></thead><tbody>
+      ${items.map(({so,d})=>`<tr><td>${esc(so.nombres)}</td><td>${esc(so.cedula||'—')}</td><td>${fmtDate(d.a.fechaApertura)}</td><td>${d.fin?fmtDate(d.fin):'—'}</td><td>${fmt(d.capital)}</td><td>${fmt(d.interesHoy)}</td><td>${fmt(d.interesVenc)}</td></tr>`).join('') || '<tr><td colspan="7" style="color:var(--tinta-suave)">Sin ahorros fijos.</td></tr>'}
+      ${items.length?`<tr><td colspan="4"><strong>Total</strong></td><td><strong>${fmt(capT)}</strong></td><td><strong>${fmt(intT)}</strong></td><td><strong>${fmt(intV)}</strong></td></tr>`:''}
+      </tbody></table></div>
+      <p class="hint">Interés estimado: capital × ${DB.config.tasaAhorro}% anual × días transcurridos. Al cumplirse la fecha de fin, el valor pasa solo a ahorro voluntario.</p>`, null, true);
+  }
+  document.getElementById('modalInner').style.maxWidth = '860px';
+}
+function openAhorroForm(socioIdSel){
   if(!sociosActivos().length){ toast('Registre primero un socio','err'); return; }
-  showModal('Nueva cuenta de ahorro', `Monto mínimo ${fmt(DB.config.ahorroMinimo)}, plazo mínimo ${DB.config.ahorroPlazoMinMeses} meses (Art. 4).`, `
+  const fin0 = sumarMeses(todayISO(), Number(DB.config.ahorroPlazoMinMeses)||12);
+  showModal('Nueva cuenta o depósito de ahorro', `Cada socio tiene una sola cuenta (su cédula es el número de cuenta). Monto mínimo ${fmt(DB.config.ahorroMinimo)}, plazo mínimo del ahorro fijo ${DB.config.ahorroPlazoMinMeses} meses (Art. 4).`, `
     <form id="ahorroForm">
-      <div class="field"><label>Socio *</label><select name="socioId" required>${sociosActivos().map(s=>`<option value="${s.id}">${esc(s.nombres)}</option>`).join('')}</select></div>
+      <div class="field"><label>Socio *</label><select name="socioId" required>${sociosActivos().slice().sort(cmpSocios).map(s=>`<option value="${s.id}" ${s.id===socioIdSel?'selected':''}>${esc(s.nombres)} — ${esc(s.cedula||'sin cédula')}</option>`).join('')}</select></div>
       <div class="grid grid-2">
-        <div class="field"><label>Tipo</label><select name="tipo"><option value="voluntario">Ahorro voluntario</option><option value="plazo">Depósito a plazo fijo</option></select></div>
-        <div class="field"><label>Fecha de apertura *</label><input type="date" name="fechaApertura" required value="${todayISO()}"></div>
-        <div class="field"><label>Monto inicial (US$) *</label><input type="number" step="0.01" min="0" name="monto" required value="${DB.config.ahorroMinimo}"></div>
-        <div class="field"><label>Plazo (meses)</label><input type="number" min="1" name="plazoMeses" value="${DB.config.ahorroPlazoMinMeses}"></div>
+        <div class="field"><label>Tipo de ahorro</label><select name="tipo" onchange="document.getElementById('ahFijoCampos').style.display=this.value==='plazo'?'contents':'none'"><option value="voluntario">Ahorro voluntario</option><option value="plazo">Ahorro fijo (a plazo)</option></select></div>
+        <div class="field"><label>Monto (US$) *</label><input type="number" step="0.01" min="0.01" name="monto" required value="${DB.config.ahorroMinimo}"></div>
+        <div class="field"><label>Fecha del depósito / aprobación *</label><input type="date" name="fechaApertura" required value="${todayISO()}"></div>
+        <div id="ahFijoCampos" style="display:none"><div class="field"><label>Fin del plazo (ahorro fijo) *</label><input type="date" name="fechaFin" value="${fin0}"></div></div>
       </div>
+      <p class="hint">Al cumplirse la fecha de fin, el ahorro fijo pasa automáticamente a ahorro voluntario. Se genera el comprobante del depósito.</p>
     </form>
   `, ()=>{
     const f = document.getElementById('ahorroForm'); const d = Object.fromEntries(new FormData(f).entries());
-    const nuevo = {id:uid('ah'), socioId:d.socioId, tipo:d.tipo, fechaApertura:d.fechaApertura, plazoMeses:Number(d.plazoMeses)||0, saldo:Number(d.monto)||0, tasaInteres:DB.config.tasaAhorro, estado:'activa'};
-    DB.ahorros.push(nuevo);
-    if(nuevo.saldo>0) DB.movAhorros.push({id:uid('mv'), ahorroId:nuevo.id, fecha:d.fechaApertura, tipo:'deposito', monto:nuevo.saldo});
-    saveDB(); toast('Cuenta de ahorro creada'); renderAhorros(document.getElementById('mainContent')); return true;
+    const so = socioById(d.socioId); const monto = Number(d.monto)||0;
+    if(!so || !numeroCuentaSocio(so)){ toast('El socio no tiene cédula registrada: complétela en Socios (la cédula es su número de cuenta)','err'); return false; }
+    if(monto<=0){ toast('Monto inválido','err'); return false; }
+    let movId;
+    if(d.tipo==='plazo'){
+      if(!d.fechaFin || d.fechaFin<=d.fechaApertura){ toast('La fecha de fin del plazo debe ser posterior al depósito','err'); return false; }
+      const nuevo = {id:uid('ah'), socioId:d.socioId, tipo:'plazo', fechaApertura:d.fechaApertura, fechaFin:d.fechaFin, plazoMeses:mesesEntreFechas(d.fechaApertura,d.fechaFin), saldo:monto, tasaInteres:DB.config.tasaAhorro, estado:'activa'};
+      DB.ahorros.push(nuevo);
+      const mv = {id:uid('mv'), ahorroId:nuevo.id, fecha:d.fechaApertura, tipo:'deposito', monto}; DB.movAhorros.push(mv); movId = mv.id;
+    } else {
+      const a = volPrincipal(d.socioId, true, d.fechaApertura);
+      a.saldo = round2(a.saldo + monto);
+      const mv = {id:uid('mv'), ahorroId:a.id, fecha:d.fechaApertura, tipo:'deposito', monto}; DB.movAhorros.push(mv); movId = mv.id;
+    }
+    saveDB(); toast('Depósito registrado en la cuenta'); refrescarAhorrosSiVisible(); setTimeout(()=>genComprobanteAhorro(movId),50); return true;
   });
 }
-function openAhorroDetalle(id){
-  const a = DB.ahorros.find(x=>x.id===id); if(!a) return;
-  const s = socioById(a.socioId);
-  const movs = DB.movAhorros.filter(m=>m.ahorroId===id).sort((x,y)=>y.fecha.localeCompare(x.fecha));
-  const totalInteres = movs.filter(m=>m.tipo==='interes').reduce((a,m)=>a+Number(m.monto),0);
-  showModal(`Cuenta de ${s?s.nombres:'—'}`, `${a.tipo==='plazo'?'Depósito a plazo fijo':'Ahorro voluntario'} · Tasa ${a.tasaInteres}% anual`, `
-    <div class="grid grid-2" style="margin-bottom:14px">
-      <div class="stat-card"><div class="lbl">Saldo actual</div><div class="val" style="font-size:20px">${fmt(a.saldo)}</div></div>
-      <div class="stat-card"><div class="lbl">Interés acreditado</div><div class="val" style="font-size:20px">${fmt(totalInteres)}</div></div>
+function openAhorroDetalle(id){ const a = DB.ahorros.find(x=>x.id===id); if(a) openCuentaAhorro(a.socioId); }
+function openCuentaAhorro(socioId){
+  const so = socioById(socioId); if(!so) return;
+  const r = resumenCuentaSocio(socioId);
+  const vol = r.vols[0];
+  const movsVol = r.vols.flatMap(a=>DB.movAhorros.filter(m=>m.ahorroId===a.id)).sort((x,y)=>String(y.fecha).localeCompare(String(x.fecha)));
+  const pend = vol ? (vol.historialFijos||[]).map((h,idx)=>({h,idx,pend:round2(Math.max(0,(h.interesEstimado||0)-(h.interesAcreditado||0)))})).filter(x=>!x.h.acreditado && x.pend>0.004) : [];
+  showModal(`Cuenta de ${so.nombres}`, `N° de cuenta: ${so.cedula||'sin cédula registrada'} · Tasa ${DB.config.tasaAhorro}% anual`, `
+    <div class="grid grid-4" style="margin-bottom:14px">
+      <div class="stat-card"><div class="lbl">Voluntario: capital</div><div class="val" style="font-size:18px">${fmt(r.volCapital)}</div></div>
+      <div class="stat-card"><div class="lbl">Voluntario: interés ganado</div><div class="val" style="font-size:18px">${fmt(r.volInteres)}</div></div>
+      <div class="stat-card"><div class="lbl">Fijo: capital</div><div class="val" style="font-size:18px">${fmt(r.fijoCapital)}</div></div>
+      <div class="stat-card"><div class="lbl">Fijo: interés ganado a hoy</div><div class="val" style="font-size:18px">${fmt(r.fijoInteres)}</div></div>
     </div>
-    <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Movimiento</th><th>Monto</th><th></th></tr></thead><tbody>
-      ${movs.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${m.tipo==='deposito'?'Depósito (ingreso)':(m.tipo==='retiro'?'Retiro (egreso)':'Interés acreditado')}</td><td>${fmt(m.monto)}</td>
-      <td>${(m.tipo==='deposito'||m.tipo==='retiro')?`<button class="btn btn-sm btn-ghost" onclick="genComprobanteAhorro('${m.id}')">📄 Comprobante</button>`:''}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
+    <h4 style="margin:6px 0">💧 Ahorro voluntario — saldo ${fmt(r.volSaldo)}</h4>
+    ${pend.map(x=>`<div class="helptext" style="background:#FBEBD9;margin-bottom:8px">Un ahorro fijo (${fmtDate(x.h.fechaInicio)} → ${fmtDate(x.h.fechaFin)}) cumplió su plazo y pasó a voluntario. Interés ganado pendiente de acreditar: <strong>${fmt(x.pend)}</strong>
+      <button class="btn btn-sm btn-gold solo-editor" style="margin-left:8px" onclick="acreditarInteresFijoCumplido('${vol.id}',${x.idx})">Acreditar interés</button></div>`).join('')}
+    <div class="table-wrap" style="max-height:26vh;overflow:auto"><table><thead><tr><th>Fecha</th><th>Movimiento</th><th>Monto</th><th></th></tr></thead><tbody>
+      ${movsVol.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${ETIQ_MOV_AHORRO[m.tipo]||m.tipo}${m.origenFijo?' <span class="badge neutral">fue ahorro fijo</span>':''}</td><td>${fmt(m.monto)}</td>
+      <td>${m.tipo!=='interes'?`<button class="btn btn-sm btn-ghost" onclick="genComprobanteAhorro('${m.id}')">📄 Comprobante</button>`:''}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--tinta-suave)">Sin movimientos voluntarios</td></tr>'}
     </tbody></table></div>
-    ${a.estado!=='cerrado' ? `
-    <div class="grid grid-3" style="margin-top:16px">
-      <button class="btn btn-primary" onclick="movAhorro('${a.id}','deposito')">+ Depósito</button>
-      <button class="btn btn-ghost" onclick="movAhorro('${a.id}','retiro')">− Retiro</button>
-      <button class="btn btn-gold" onclick="movAhorro('${a.id}','interes')">% Interés generado</button>
-    </div>` : '<p class="badge neutral">Cuenta cerrada</p>'}
+    <div class="grid grid-2 solo-editor" style="margin-top:10px;grid-template-columns:repeat(4,1fr)">
+      <button class="btn btn-primary btn-sm" onclick="movAhorroSocio('${so.id}','deposito')">+ Depósito</button>
+      <button class="btn btn-ghost btn-sm" onclick="movAhorroSocio('${so.id}','retiro')">− Retiro</button>
+      <button class="btn btn-gold btn-sm" onclick="movAhorroSocio('${so.id}','interes')">% Interés</button>
+      <button class="btn btn-gold btn-sm" onclick="openPasarAFijo('${so.id}')" ${r.volSaldo>0?'':'disabled'}>🔒 Pasar a ahorro fijo</button>
+    </div>
+    <h4 style="margin:16px 0 6px">🔒 Ahorro fijo — capital ${fmt(r.fijoCapital)}</h4>
+    <div class="table-wrap"><table><thead><tr><th>Fecha de depósito</th><th>Fin del plazo</th><th>Capital</th><th>Interés a hoy</th><th>Estado</th><th></th></tr></thead><tbody>
+      ${r.fijos.map(x=>{ const mv = DB.movAhorros.filter(m=>m.ahorroId===x.a.id && (m.tipo==='deposito'||m.tipo==='traspaso_ent')).sort((p,q)=>String(p.fecha).localeCompare(String(q.fecha)))[0];
+        return `<tr><td>${fmtDate(x.a.fechaApertura)}</td><td>${x.fin?fmtDate(x.fin):'—'}</td><td>${fmt(x.capital)}</td><td>${fmt(x.interesHoy)}</td>
+        <td>${x.vigente?`<span class="badge ok">Vigente${x.diasRest!=null?` · faltan ${x.diasRest} día(s)`:''}</span>`:'<span class="badge bad">Cumplido</span>'}</td>
+        <td style="white-space:nowrap">${mv?`<button class="btn btn-sm btn-ghost" onclick="genComprobanteAhorro('${mv.id}')">📄 Comprobante</button>`:''} <button class="btn btn-sm btn-ghost solo-editor" onclick="movAhorro('${x.a.id}','retiro')">− Retiro</button> <button class="btn btn-sm btn-danger" onclick="eliminarAhorro('${x.a.id}')">🗑️</button></td></tr>`; }).join('') || '<tr><td colspan="6" style="color:var(--tinta-suave)">Sin ahorros fijos. Use "Pasar a ahorro fijo" o "+ Nueva cuenta / depósito".</td></tr>'}
+    </tbody></table></div>
     <div class="modal-actions" style="justify-content:flex-start">
-      <button class="btn btn-danger btn-sm" onclick="eliminarAhorro('${a.id}')">🗑️ Eliminar cuenta</button>
+      ${vol?`<button class="btn btn-danger btn-sm" onclick="eliminarAhorro('${vol.id}')">🗑️ Eliminar ahorro voluntario</button>`:''}
     </div>
   `, null, true);
+  document.getElementById('modalInner').style.maxWidth = '900px';
+}
+function movAhorroSocio(socioId, tipo){
+  const a = volPrincipal(socioId, tipo==='deposito');
+  if(!a){ toast('El socio no tiene ahorro voluntario','err'); return; }
+  movAhorro(a.id, tipo);
+}
+function acreditarInteresFijoCumplido(ahorroId, idx){
+  const a = DB.ahorros.find(x=>x.id===ahorroId); if(!a || !a.historialFijos || !a.historialFijos[idx]) return;
+  const h = a.historialFijos[idx]; const v = round2(Math.max(0,(h.interesEstimado||0)-(h.interesAcreditado||0)));
+  if(v<=0) return;
+  a.saldo = round2(a.saldo+v);
+  DB.movAhorros.push({id:uid('mv'), ahorroId:a.id, fecha:todayISO(), tipo:'interes', monto:v});
+  h.acreditado = true;
+  saveDB(); toast('Interés acreditado al ahorro voluntario'); refrescarAhorrosSiVisible(); openCuentaAhorro(a.socioId);
+}
+function openPasarAFijo(socioId){
+  const so = socioById(socioId); const a = volPrincipal(socioId,false); if(!so||!a) return;
+  const fin0 = sumarMeses(todayISO(), Number(DB.config.ahorroPlazoMinMeses)||12);
+  showModal(`Pasar a ahorro fijo — ${so.nombres}`, `Disponible en ahorro voluntario: ${fmt(a.saldo)}. El valor sale del voluntario y queda como depósito a plazo fijo hasta la fecha de fin; luego vuelve solo a voluntario.`, `
+    <form id="fijoForm"><div class="grid grid-2">
+      <div class="field"><label>Monto a pasar (US$) *</label><input type="number" step="0.01" min="0.01" max="${a.saldo}" name="monto" required value="${a.saldo}"></div>
+      <div class="field"><label>Fecha de aprobación (inicio) *</label><input type="date" name="fechaIni" required value="${todayISO()}"></div>
+      <div class="field"><label>Fin del plazo *</label><input type="date" name="fechaFin" required value="${fin0}"></div>
+    </div></form>`, ()=>{
+    const d = Object.fromEntries(new FormData(document.getElementById('fijoForm')).entries());
+    const monto = round2(Number(d.monto)||0);
+    if(monto<=0 || monto>a.saldo+0.004){ toast('El monto debe ser mayor a 0 y no superar el saldo voluntario','err'); return false; }
+    if(!d.fechaFin || d.fechaFin<=d.fechaIni){ toast('La fecha de fin debe ser posterior a la de aprobación','err'); return false; }
+    a.saldo = round2(a.saldo - monto);
+    DB.movAhorros.push({id:uid('mv'), ahorroId:a.id, fecha:d.fechaIni, tipo:'traspaso_sal', monto});
+    const nuevo = {id:uid('ah'), socioId, tipo:'plazo', fechaApertura:d.fechaIni, fechaFin:d.fechaFin, plazoMeses:mesesEntreFechas(d.fechaIni,d.fechaFin), saldo:monto, tasaInteres:DB.config.tasaAhorro, estado:'activa'};
+    DB.ahorros.push(nuevo);
+    const mv = {id:uid('mv'), ahorroId:nuevo.id, fecha:d.fechaIni, tipo:'traspaso_ent', monto}; DB.movAhorros.push(mv);
+    saveDB(); toast('Pasado a ahorro fijo'); refrescarAhorrosSiVisible(); closeModal(); setTimeout(()=>genComprobanteAhorro(mv.id),50); return true;
+  });
 }
 function eliminarAhorro(id){
   const a = DB.ahorros.find(x=>x.id===id); if(!a) return;
   if(!confirm('¿Eliminar definitivamente esta cuenta de ahorro y su historial de movimientos?')) return;
   DB.ahorros = DB.ahorros.filter(x=>x.id!==id);
   DB.movAhorros = DB.movAhorros.filter(m=>m.ahorroId!==id);
-  saveDB(); toast('Cuenta de ahorro eliminada'); closeModal(); renderAhorrosTabla();
+  saveDB(); toast('Ahorro eliminado'); closeModal(); refrescarAhorrosSiVisible();
 }
 function movAhorro(ahorroId, tipo){
   const labels = {deposito:'Monto a depositar (US$):', retiro:'Monto a retirar (US$):', interes:'Monto de interés a acreditar (US$):'};
@@ -1670,38 +1844,45 @@ function movAhorro(ahorroId, tipo){
   const val = Number(monto);
   if(!val || val<=0){ toast('Monto inválido','err'); return; }
   const a = DB.ahorros.find(x=>x.id===ahorroId); if(!a) return;
-  if(tipo==='retiro' && val>a.saldo){ toast('El monto excede el saldo disponible','err'); return; }
+  if(tipo==='retiro' && val>a.saldo+0.004){ toast('El monto excede el saldo disponible','err'); return; }
   const signo = tipo==='retiro' ? -1 : 1;
   a.saldo = round2(a.saldo + signo*val);
   const nuevoMov = {id:uid('mv'), ahorroId, fecha:todayISO(), tipo, monto:val};
   DB.movAhorros.push(nuevoMov);
   saveDB(); toast('Movimiento registrado'); closeModal();
+  refrescarAhorrosSiVisible();
   if(tipo==='deposito' || tipo==='retiro'){
     genComprobanteAhorro(nuevoMov.id);
   } else {
-    openAhorroDetalle(ahorroId);
+    openCuentaAhorro(a.socioId);
   }
 }
 function genComprobanteAhorro(movId){
   const m = DB.movAhorros.find(x=>x.id===movId); if(!m) return;
   const a = DB.ahorros.find(x=>x.id===m.ahorroId); if(!a) return;
   const s = socioById(a.socioId);
-  const esDeposito = m.tipo==='deposito';
+  const esFijo = a.tipo==='plazo' || !!m.origenFijo || m.tipo==='traspaso_ent';
+  const ini = m.origenFijo ? m.origenFijo.fechaInicio : a.fechaApertura;
+  const fin = m.origenFijo ? m.origenFijo.fechaFin : ahorroFin(a);
+  const cumplido = !!m.origenFijo || (a.tipo==='plazo' && fin && fin < todayISO());
+  const ingreso = m.tipo!=='retiro' && m.tipo!=='traspaso_sal';
+  const titulo = m.tipo==='traspaso_ent' ? 'COMPROBANTE DE AHORRO FIJO (pasado desde ahorro voluntario)' : (m.tipo==='traspaso_sal' ? 'COMPROBANTE DE TRASPASO A AHORRO FIJO' : `COMPROBANTE DE ${ingreso?'DEPÓSITO':'RETIRO'} DE ${esFijo?'AHORRO FIJO':'AHORRO VOLUNTARIO'}`);
   printDoc(`<div class="doc-page compacto">
     ${membreteHTML()}
     <h2>${esc(DB.config.nombreCaja)}</h2>
-    <div class="doc-sub">COMPROBANTE DE ${esDeposito?'DEPOSITO':'RETIRO'} DE AHORRO</div>
+    <div class="doc-sub">${titulo}</div>
     <table style="width:100%">
       <tr><th style="width:40%">Socio/a</th><td>${esc(s?s.nombres:'-')}</td></tr>
-      <tr><th>Cedula</th><td>${esc(s&&s.cedula||'-')}</td></tr>
-      <tr><th>Tipo de cuenta</th><td>${a.tipo==='plazo'?'Deposito a plazo fijo':'Ahorro voluntario'}</td></tr>
-      <tr><th>Fecha</th><td>${fmtDate(m.fecha)}</td></tr>
-      <tr><th style="background:#eee"><strong>${esDeposito?'Monto depositado':'Monto retirado'}</strong></th><td style="background:#eee"><strong>${fmt(m.monto)}</strong></td></tr>
-      <tr><th>Saldo resultante en la cuenta</th><td>${fmt(a.saldo)}</td></tr>
-      <tr><th>Tasa de interes de la cuenta</th><td>${a.tasaInteres}% anual</td></tr>
+      <tr><th>N° de cuenta (cédula)</th><td>${esc(s&&s.cedula||'-')}</td></tr>
+      <tr><th>Tipo de ahorro</th><td>${esFijo?'Ahorro fijo (a plazo)':'Ahorro voluntario'}</td></tr>
+      <tr><th>${esFijo&&ingreso?'Fecha de depósito':'Fecha'}</th><td>${fmtDate(m.fecha)}</td></tr>
+      ${esFijo?`<tr><th>Inicio del plazo</th><td>${fmtDate(ini)}</td></tr><tr><th>Fin del plazo</th><td>${fin?fmtDate(fin):'-'}${ini&&fin?` (${mesesEntreFechas(ini,fin)} meses)`:''}</td></tr>`:''}
+      <tr><th style="background:#eee"><strong>${ingreso?'Monto depositado':'Monto retirado'}</strong></th><td style="background:#eee"><strong>${fmt(m.monto)}</strong></td></tr>
+      <tr><th>Saldo actual de esta cuenta de ahorro</th><td>${fmt(a.saldo)}</td></tr>
+      <tr><th>Tasa de interés</th><td>${a.tasaInteres}% anual</td></tr>
     </table>
-    <p>${esDeposito?'La Caja recibe conforme el monto senalado, el cual queda registrado a favor del socio/a en su cuenta de ahorro.':'El/la socio/a recibe conforme el monto senalado, retirado de su cuenta de ahorro.'}</p>
-    <div class="doc-signs"><div>${esc(DB.config.nombreTesorero||'')}<br>Tesoreria</div><div>Recibido conforme<br>${esc(s?s.nombres:'Socio/a')}</div></div>
+    <p>${esFijo&&ingreso?`La Caja recibe conforme el monto señalado como ahorro fijo, que se mantiene hasta el fin del plazo${fin?` (${fmtDate(fin)})`:''}; cumplida esa fecha pasa automáticamente a ahorro voluntario.`:(ingreso?'La Caja recibe conforme el monto señalado, el cual queda registrado a favor del socio/a en su cuenta de ahorro.':'El/la socio/a recibe conforme el monto señalado, retirado de su cuenta de ahorro.')}${cumplido&&esFijo?' El plazo ya se cumplió y el valor pasó a ahorro voluntario.':''}</p>
+    <div class="doc-signs"><div>${esc(DB.config.nombreTesorero||'')}<br>Tesorería</div><div>Recibido conforme<br>${esc(s?s.nombres:'Socio/a')}</div></div>
   </div>`);
 }
 
@@ -3458,20 +3639,9 @@ function renderMoraCobrada(main){
 
 /* ================= AHORRO A PLAZO FIJO: de qué socio proviene y costo del interés (3%) ================= */
 function ahorroFijoItems(){
-  const hoy = todayISO();
   return DB.ahorros.filter(a=>a.tipo==='plazo' && a.estado!=='cerrado').map(a=>{
-    const so = socioById(a.socioId);
-    const plazo = Number(a.plazoMeses)||0;
-    const venc = plazo ? sumarMeses(a.fechaApertura, plazo) : '';
-    const vigente = ahorroPlazoVigente(a);
-    const interesAcred = DB.movAhorros.filter(m=>m.ahorroId===a.id && m.tipo==='interes').reduce((x,m)=>x+Number(m.monto),0);
-    const capital = Math.max(0, round2(a.saldo - interesAcred));
-    const tasa = (Number(a.tasaInteres)||Number(DB.config.tasaAhorro)||0)/100;
-    const dias = Math.max(0, Math.floor((new Date(hoy+'T00:00:00') - new Date(a.fechaApertura+'T00:00:00'))/86400000));
-    const topeDias = venc ? Math.max(0, Math.round((new Date(venc+'T00:00:00') - new Date(a.fechaApertura+'T00:00:00'))/86400000)) : dias;
-    return { a, so, venc, vigente, capital, tasa:tasa*100,
-      interesHoy: round2(capital*tasa*Math.min(dias, topeDias)/365),
-      interesVenc: round2(capital*tasa*plazo/12) };
+    const d = datosFijo(a);
+    return { a, so:socioById(a.socioId), venc:d.fin, vigente:d.vigente, capital:d.capital, tasa:d.tasa, interesHoy:d.interesHoy, interesVenc:d.interesVenc };
   }).sort((x,y)=>String(x.so?x.so.nombres:'').localeCompare(String(y.so?y.so.nombres:''),'es',{sensitivity:'base'}));
 }
 function openAhorroFijoDetalle(){
@@ -3520,7 +3690,7 @@ function revisarBalance(){
   const ok25 = Math.abs(ledg('social') - expF('social')) <= tolM && Math.abs(ledg('riesgos') - expF('riesgos')) <= tolM;
   checks.push({id:'mora', titulo:'Reparto de la mora: 25% al Fondo Social y 25% al de Gestión de Riesgos', esperado:`Social ${fmt(round2(expF('social')))} · Riesgos ${fmt(round2(expF('riesgos')))}`, actual:`Social ${fmt(ledg('social'))} · Riesgos ${fmt(ledg('riesgos'))}`, ok:ok25});
   const malAhorro = DB.ahorros.filter(a=>{ const ms = DB.movAhorros.filter(m=>m.ahorroId===a.id); if(!ms.length) return false;
-    const net = ms.reduce((x,m)=>x+(m.tipo==='retiro'?-Number(m.monto):Number(m.monto)),0); return Math.abs(a.saldo-net)>tol; });
+    const net = ms.reduce((x,m)=>x+ahorroMovNeto(m),0); return Math.abs(a.saldo-net)>tol; });
   checks.push({id:'ahorros', titulo:'Cuentas de ahorro: el saldo debe igualar los movimientos', esperado:'Saldo = depósitos − retiros + intereses', actual: malAhorro.length ? `${malAhorro.length} cuenta(s) con diferencia: ${malAhorro.map(a=>{const so=socioById(a.socioId); return so?so.nombres:'—';}).join(', ')}` : 'Todas cuadran', ok:malAhorro.length===0});
   const malCred = DB.creditos.filter(c=>!c.historico && c.tabla && c.tabla.length && ['desembolsado','cancelado'].includes(c.estado)).filter(c=>{
     const pagos = (c.pagosRegistrados||[]).reduce((a,p)=>a+(Number(p.capital)||0)+(Number(p.interes)||0),0);
@@ -4624,7 +4794,92 @@ function corregirFechasFuturas(){
   });
   saveDB(); closeModal(); toast(`Fechas corregidas: ${lista.length} registro(s) pasaron a ${fmtDate(hoy)}`); render();
 }
+/* ================= PORTAL DE SOCIOS (solo lectura): Reglamento, Ahorros y Créditos por cédula ================= */
+function socioPorCedula(txt){
+  const d = String(txt||'').replace(/\D/g,''); if(!d) return null;
+  return DB.socios.find(so=>String(so.cedula||'').replace(/\D/g,'')===d) || null;
+}
+function mostrarPortalLector(){
+  let p = document.getElementById('portalLector');
+  if(!p){ p = document.createElement('div'); p.id='portalLector'; p.className='no-print'; document.body.appendChild(p); }
+  p.style.display = 'block'; portalInicio();
+}
+function portalInicio(){
+  const p = document.getElementById('portalLector'); p.scrollTop = 0;
+  p.innerHTML = `<div class="portal-wrap">
+    <img class="portal-logo" src="logo-caja.png" alt="Caja de Ahorro y Crédito Omaguas San Francisco">
+    <p style="color:var(--tinta-suave);margin:4px 0 0">Consulta para socios · solo lectura</p>
+    <div class="portal-grid">
+      <button class="portal-btn" onclick="portalReglamento()"><span class="pi">📘</span>Reglamento</button>
+      <button class="portal-btn" onclick="portalConsulta('ahorros')"><span class="pi">💧</span>Ahorros</button>
+      <button class="portal-btn" onclick="portalConsulta('creditos')"><span class="pi">🌱</span>Créditos</button>
+    </div>
+    <button class="btn btn-ghost" onclick="cerrarSesion()">Salir</button>
+  </div>`;
+}
+function portalReglamento(){ window.open('reglamento.pdf','_blank'); }
+function portalConsulta(tipo){
+  const p = document.getElementById('portalLector'); p.scrollTop = 0;
+  const titulo = tipo==='ahorros' ? '💧 Mis ahorros' : '🌱 Mis créditos';
+  p.innerHTML = `<div class="portal-wrap portal-sub">
+    <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px"><button class="btn btn-ghost btn-sm" onclick="portalInicio()">← Inicio</button><button class="btn btn-ghost btn-sm" onclick="cerrarSesion()">Salir</button></div>
+    <h2 style="margin:0 0 4px">${titulo}</h2>
+    <p class="desc" style="margin-bottom:12px">Escriba su número de cédula para ver solo la información de su cuenta.</p>
+    <form id="portalForm" style="display:flex;gap:8px;flex-wrap:wrap" onsubmit="event.preventDefault();portalBuscar('${tipo}')">
+      <input id="portalCedula" inputmode="numeric" autocomplete="off" placeholder="Número de cédula" style="flex:1;min-width:200px;padding:12px;border:1px solid var(--borde);border-radius:10px;font-size:16px">
+      <button class="btn btn-primary" type="submit">Consultar</button>
+    </form>
+    <div id="portalResultado" style="margin-top:16px"></div>
+  </div>`;
+  setTimeout(()=>{ const i=document.getElementById('portalCedula'); if(i) i.focus(); },50);
+}
+function portalBuscar(tipo){
+  const so = socioPorCedula(document.getElementById('portalCedula').value);
+  const out = document.getElementById('portalResultado');
+  if(!so){ out.innerHTML = '<div class="helptext" style="background:#FBEBD9">No encontramos esa cédula. Verifique el número e intente de nuevo.</div>'; return; }
+  out.innerHTML = `<div class="card" style="margin-bottom:12px"><strong style="font-size:17px">${esc(so.nombres)}</strong><div style="font-size:12.5px;color:var(--tinta-suave)">Cédula / N° de cuenta: ${esc(so.cedula)}</div></div>` + (tipo==='ahorros' ? portalHtmlAhorros(so) : portalHtmlCreditos(so));
+}
+function portalHtmlAhorros(so){
+  const r = resumenCuentaSocio(so.id);
+  if(!r.regs.length) return '<div class="empty">Este socio todavía no tiene cuenta de ahorro.</div>';
+  const movs = DB.ahorros.filter(a=>a.socioId===so.id).flatMap(a=>DB.movAhorros.filter(m=>m.ahorroId===a.id)).sort((x,y)=>String(y.fecha).localeCompare(String(x.fecha)));
+  return `<div class="grid grid-2" style="margin-bottom:12px">
+      <div class="stat-card"><div class="lbl">Ahorro voluntario</div><div class="val" style="font-size:22px">${fmt(r.volSaldo)}</div><div class="sub">Capital ${fmt(r.volCapital)} · interés ganado ${fmt(r.volInteres)}</div></div>
+      <div class="stat-card"><div class="lbl">Ahorro fijo</div><div class="val" style="font-size:22px">${fmt(r.fijoCapital)}</div><div class="sub">Interés ganado a hoy ${fmt(r.fijoInteres)}</div></div>
+    </div>
+    <h4 style="margin:10px 0 6px">Ahorros fijos</h4>
+    <div class="table-wrap"><table><thead><tr><th>Depósito</th><th>Fin del plazo</th><th>Capital</th><th>Interés a hoy</th><th>Estado</th></tr></thead><tbody>
+      ${r.fijos.map(x=>`<tr><td>${fmtDate(x.a.fechaApertura)}</td><td>${x.fin?fmtDate(x.fin):'—'}</td><td>${fmt(x.capital)}</td><td>${fmt(x.interesHoy)}</td><td>${x.vigente?'<span class="badge ok">Vigente</span>':'<span class="badge bad">Cumplido</span>'}</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">No tiene ahorros fijos.</td></tr>'}
+    </tbody></table></div>
+    <h4 style="margin:14px 0 6px">Movimientos</h4>
+    <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Movimiento</th><th>Monto</th></tr></thead><tbody>
+      ${movs.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${ETIQ_MOV_AHORRO[m.tipo]||m.tipo}</td><td>${fmt(m.monto)}</td></tr>`).join('') || '<tr><td colspan="3" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
+    </tbody></table></div>`;
+}
+function portalHtmlCreditos(so){
+  const ETQ = {solicitado:'Solicitado', aprobado:'Aprobado', desembolsado:'Vigente', cancelado:'Pagado completo', novado:'Novado', rechazado:'Rechazado'};
+  const lista = DB.creditos.filter(c=>c.solicitanteId===so.id).sort((a,b)=>String(b.fechaDesembolso||b.fechaSolicitud||'').localeCompare(String(a.fechaDesembolso||a.fechaSolicitud||'')));
+  if(!lista.length) return '<div class="empty">Este socio no tiene créditos registrados.</div>';
+  return lista.map(c=>{
+    const entregado = ['desembolsado','cancelado','novado'].includes(c.estado);
+    const cap = entregado ? capitalPagadoCredito(c) : 0, inte = entregado ? round2(totalPagadoCredito(c)-cap) : 0;
+    const mora = entregado ? totalMoraCredito(c) : 0;
+    return `<div class="card" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><strong>Crédito #${c.numero} · ${esc(textoDestino(c))}</strong><span class="badge ${c.estado==='cancelado'?'ok':(c.estado==='desembolsado'?'info':'neutral')}">${ETQ[c.estado]||c.estado}</span></div>
+      <div style="font-size:13px;color:var(--tinta-suave);margin:4px 0 8px">Monto ${fmt(c.monto)} · ${c.plazoMeses} meses · ${c.tasaInteres}% anual${c.fechaDesembolso?` · desembolsado ${fmtDate(c.fechaDesembolso)}`:''}</div>
+      ${entregado?`<div class="grid grid-4" style="margin-bottom:10px">
+        <div class="stat-card"><div class="lbl">Saldo pendiente</div><div class="val" style="font-size:17px">${c.estado==='desembolsado'?fmt(saldoPendienteCredito(c)):fmt(0)}</div></div>
+        <div class="stat-card"><div class="lbl">Capital pagado</div><div class="val" style="font-size:17px">${fmt(cap)}</div></div>
+        <div class="stat-card"><div class="lbl">Interés pagado</div><div class="val" style="font-size:17px">${fmt(inte)}</div></div>
+        <div class="stat-card"><div class="lbl">Mora pendiente</div><div class="val" style="font-size:17px">${fmt(mora)}</div></div></div>`:''}
+      ${entregado && c.tabla && c.tabla.length?`<div class="table-wrap"><table><thead><tr><th>Cuota</th><th>Vence</th><th>Valor</th><th>Estado</th></tr></thead><tbody>
+        ${c.tabla.map(t=>`<tr><td>${t.numero}</td><td>${fmtDate(t.fechaVenc)}</td><td>${fmt(t.cuota)}</td><td>${t.pagado?`<span class="badge ok">Pagada ${t.fechaPago?fmtDate(t.fechaPago):''}</span>`:(diasMora(t.fechaVenc)>0&&c.destino!=='estudiantil'?'<span class="badge bad">Vencida</span>':'<span class="badge neutral">Pendiente</span>')}</td></tr>`).join('')}
+      </tbody></table></div>`:''}
+    </div>`;
+  }).join('');
+}
 function mostrarAvisosInicio(){
+  if(!puedeEditar()) return;
   const cambios = window._avisoFondos || []; window._avisoFondos = [];
   const futuras = puedeEditar() ? fechasFuturasLista() : [];
   const anteriores = puedeEditar() ? creditosAnterioresAlFondo() : [];
@@ -4648,6 +4903,8 @@ function mostrarAvisosInicio(){
 }
 function arrancarApp(){
   aplicarModoSesion();
+  if(!puedeEditar()){ mostrarPortalLector(); return; }
+  try{ const p = document.getElementById('portalLector'); if(p) p.style.display='none'; }catch(e){}
   if(puedeEditar()){ try{ const _ap = sincronizarAportesDesgravamen(DB); if(_ap.length){ window._avisoAportes = (window._avisoAportes||[]).concat(_ap); saveDB(); } }catch(e){} }
   render();
   setTimeout(()=>{ try{ mostrarAvisosInicio(); }catch(e){} }, 400);
