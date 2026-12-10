@@ -3,7 +3,7 @@
 // Cuando hay conexión, revisa en segundo plano si hay una versión nueva
 // del archivo y la guarda para la próxima vez que se abra la app.
 
-const CACHE_NAME = 'caja-osf-v20';
+const CACHE_NAME = 'caja-osf-v21';
 const ASSETS = [
   './',
   './index.html',
@@ -33,6 +33,8 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+  // Los datos publicados para socios siempre se piden a internet (el navegador no los toma del caché de la app).
+  if (new URL(event.request.url).pathname.endsWith('datos-socios.json')) return;
 
   event.respondWith(
     caches.match(event.request).then((cached) => {

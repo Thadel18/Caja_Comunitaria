@@ -222,12 +222,12 @@ body.solo-lectura .btn-danger, body.solo-lectura .solo-editor{display:none !impo
 #portalLector{position:fixed;inset:0;z-index:400;background:linear-gradient(180deg,var(--crema) 0%,var(--verde-100) 100%);overflow-y:auto;display:none}
 .portal-wrap{max-width:760px;margin:0 auto;padding:22px 16px 40px;text-align:center}
 .portal-logo{width:200px;max-width:60vw;height:auto;margin:6px auto 4px;display:block}
-.portal-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:26px 0 22px}
+.portal-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;margin:24px auto 22px;max-width:440px}
 .portal-btn{background:#fff;border:2px solid var(--verde-500);border-radius:18px;padding:22px 8px;cursor:pointer;font-weight:800;font-size:15px;color:var(--verde-900);display:flex;flex-direction:column;align-items:center;gap:8px;box-shadow:0 3px 10px rgba(0,0,0,.08);font-family:inherit}
 .portal-btn .pi{font-size:44px;line-height:1}
 .portal-btn:active{transform:scale(.97)}
 .portal-sub{text-align:left}
-@media(max-width:520px){.portal-grid{gap:8px}.portal-btn{font-size:13px;padding:16px 4px}.portal-btn .pi{font-size:34px}}
+@media(max-width:520px){.portal-grid{gap:10px}.portal-btn{font-size:14px;padding:18px 4px}.portal-btn .pi{font-size:38px}}
 #lecturaBanner{background:#3B7EA1;color:#fff;padding:9px 14px;text-align:center;font-size:13px;font-weight:700}
 </style>
 </head>
@@ -4365,6 +4365,11 @@ function renderRespaldo(main){
         <button class="btn btn-primary" onclick="exportarRespaldo()">Descargar respaldo (.json)</button>
         <p class="hint" style="margin-top:10px">${DB.config.ultimoRespaldoLocal ? `Último respaldo descargado: <strong>${new Date(DB.config.ultimoRespaldoLocal).toLocaleString('es-EC')}</strong>` : 'Todavía no ha descargado ningún respaldo en este dispositivo.'}</p>
       </div>
+      <div class="card solo-editor" style="grid-column:1/-1">
+        <h3 style="margin-top:0">📢 Datos para el portal de socios</h3>
+        <p style="font-size:13.5px;color:var(--tinta-suave)">Los socios consultan con su cédula desde su propio teléfono, y su teléfono no tiene los datos de la caja. Para que vean sus aportes, ahorros y créditos, descargue este archivo y súbalo al repositorio (donde está <code>index.html</code>) con el nombre exacto <code>datos-socios.json</code>. Cada socio solo puede abrir su propia información: el archivo va cifrado con su cédula. Repita este paso cada vez que quiera actualizarles la información.</p>
+        <button id="btnPublicar" class="btn btn-gold" onclick="publicarDatosSocios()">📢 Descargar datos para socios</button>
+      </div>
       <div class="card">
         <h3 style="margin-top:0">⬆️ Restaurar respaldo</h3>
         <p style="font-size:13.5px;color:var(--tinta-suave)">Cargue un archivo de respaldo previamente exportado. <strong>Esto reemplazará los datos actuales</strong> en este dispositivo.</p>
@@ -4598,7 +4603,15 @@ function iniciarSeguridad(){
     arrancarApp();
   } else if(users.length){ mostrarPantallaLogin(null);
   } else if(legacy){ mostrarPantallaLogin(legacy);
+  } else if(!(DB.socios||[]).length && location.hash!=='#editor'){ mostrarPantallaSoloVer();
   } else { mostrarPantallaConfigurarAcceso(); }
+}
+// Teléfono de un socio (sin datos propios): solo puede entrar a consultar. Los editores configuran su acceso en la app principal.
+function mostrarPantallaSoloVer(){
+  document.getElementById('authTitle').textContent = 'Caja Omaguas San Francisco';
+  document.getElementById('authDesc').textContent = 'Consulta para socios: reglamento, aportes, ahorros y créditos con su número de cédula.';
+  document.getElementById('authFormWrap').innerHTML = `<button type="button" class="btn btn-gold" style="width:100%;justify-content:center;padding:14px" onclick="entrarSoloLectura()">👁️ Entrar a consultar</button>`;
+  document.getElementById('authOverlay').style.display = 'flex';
 }
 function mostrarPantallaConfigurarAcceso(){
   document.getElementById('authTitle').textContent = 'Configure el acceso a la app';
@@ -4794,11 +4807,73 @@ function corregirFechasFuturas(){
   });
   saveDB(); closeModal(); toast(`Fechas corregidas: ${lista.length} registro(s) pasaron a ${fmtDate(hoy)}`); render();
 }
-/* ================= PORTAL DE SOCIOS (solo lectura): Reglamento, Ahorros y Créditos por cédula ================= */
+/* ================= PORTAL DE SOCIOS (solo lectura): Reglamento, Aportes, Ahorros y Créditos por cédula ================= */
+function soloDigitos(t){ return String(t||'').replace(/\D/g,''); }
 function socioPorCedula(txt){
-  const d = String(txt||'').replace(/\D/g,''); if(!d) return null;
-  return DB.socios.find(so=>String(so.cedula||'').replace(/\D/g,'')===d) || null;
+  const d = soloDigitos(txt); if(!d) return null;
+  return DB.socios.find(so=>soloDigitos(so.cedula)===d) || null;
 }
+// Resumen de UN socio (sirve para mostrarlo en pantalla y para publicarlo cifrado a los teléfonos de los socios)
+function vistaSocio(so){
+  const r = resumenCuentaSocio(so.id);
+  const movs = DB.ahorros.filter(a=>a.socioId===so.id).flatMap(a=>DB.movAhorros.filter(m=>m.ahorroId===a.id)).map(m=>({fecha:m.fecha,tipo:m.tipo,monto:m.monto})).sort((x,y)=>String(y.fecha).localeCompare(String(x.fecha)));
+  const totA = totalAportesSocio(so), meta = Number(DB.config.aporteMaximo)||0;
+  return {
+    nombre: so.nombres, cedula: so.cedula, generado: new Date().toISOString(),
+    aportes: { total:round2(totA), meta, falta:Math.max(0,round2(meta-totA)), porRubro: aportesPorRubro(so), lista: (so.aportes||[]).map(a=>({fecha:a.fecha, rubro:a.rubro||'Aporte en efectivo', monto:a.monto})).sort((x,y)=>String(y.fecha).localeCompare(String(x.fecha))) },
+    ahorros: { existe:r.regs.length>0, volSaldo:r.volSaldo, volCapital:r.volCapital, volInteres:r.volInteres, fijoCapital:r.fijoCapital, fijoInteres:r.fijoInteres,
+      fijos: r.fijos.map(x=>({ini:x.a.fechaApertura, fin:x.fin, capital:x.capital, interes:x.interesHoy, vigente:x.vigente})), movs },
+    creditos: DB.creditos.filter(c=>c.solicitanteId===so.id && c.estado!=='rechazado').sort((a,b)=>String(b.fechaDesembolso||b.fechaSolicitud||'').localeCompare(String(a.fechaDesembolso||a.fechaSolicitud||''))).map(c=>{
+      const ent = ['desembolsado','cancelado','novado'].includes(c.estado);
+      const cap = ent ? capitalPagadoCredito(c) : 0;
+      return { numero:c.numero, destino:textoDestino(c), estado:c.estado, monto:c.monto, plazo:c.plazoMeses, tasa:c.tasaInteres, fechaDesembolso:c.fechaDesembolso||'', entregado:ent,
+        saldo: c.estado==='desembolsado' ? saldoPendienteCredito(c) : 0, capPagado:cap, intPagado: ent ? round2(totalPagadoCredito(c)-cap) : 0, mora: ent ? totalMoraCredito(c) : 0,
+        tabla: ent ? (c.tabla||[]).map(t=>({n:t.numero, venc:t.fechaVenc, cuota:t.cuota, pagado:!!t.pagado, fechaPago:t.fechaPago||'', vencida: !t.pagado && c.destino!=='estudiantil' && diasMora(t.fechaVenc)>0})) : [] };
+    })
+  };
+}
+/* ---- Datos publicados (cifrados con la cédula de cada socio) ---- */
+const PUB_ITER = 60000;
+function bytesB64(buf){ let t=''; new Uint8Array(buf).forEach(b=>t+=String.fromCharCode(b)); return btoa(t); }
+function b64Bytes(t){ return Uint8Array.from(atob(t), c=>c.charCodeAt(0)); }
+async function pubDerivar(ced, sal){
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(soloDigitos(ced)), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({name:'PBKDF2', hash:'SHA-256', salt:new TextEncoder().encode(sal), iterations:PUB_ITER}, base, 256);
+}
+async function pubId(ced){ return Array.from(new Uint8Array(await pubDerivar(ced,'osf-id-v1'))).map(x=>x.toString(16).padStart(2,'0')).join(''); }
+async function pubClave(ced){ return crypto.subtle.importKey('raw', await pubDerivar(ced,'osf-key-v1'), 'AES-GCM', false, ['encrypt','decrypt']); }
+async function publicarDatosSocios(){
+  if(!puedeEditar()) return;
+  if(!(window.crypto && crypto.subtle)){ toast('Este navegador no permite cifrar datos (use https)','err'); return; }
+  const btn = document.getElementById('btnPublicar'); if(btn){ btn.disabled = true; btn.textContent = 'Preparando…'; }
+  try{
+    const registros = {}; let n = 0, sinCedula = 0;
+    for(const so of DB.socios){
+      if(!soloDigitos(so.cedula)){ sinCedula++; continue; }
+      const v = vistaSocio(so); const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, await pubClave(so.cedula), new TextEncoder().encode(JSON.stringify(v)));
+      registros[await pubId(so.cedula)] = { iv:bytesB64(iv), ct:bytesB64(ct) }; n++;
+    }
+    const out = { v:1, generado:new Date().toISOString(), registros };
+    const blob = new Blob([JSON.stringify(out)], {type:'application/json'});
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'datos-socios.json'; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+    toast(`Archivo listo: ${n} socio(s)${sinCedula?` (${sinCedula} sin cédula, omitidos)`:''}`);
+  }catch(e){ console.error(e); toast('No se pudo preparar el archivo','err'); }
+  if(btn){ btn.disabled = false; btn.textContent = '📢 Descargar datos para socios'; }
+}
+async function cargarDatosPublicados(){
+  try{ const r = await fetch('datos-socios.json?t='+Date.now(), {cache:'no-store'}); if(r.ok){ const j = await r.json(); try{ localStorage.setItem('cajaOSF_pub', JSON.stringify(j)); }catch(e){} return j; } }catch(e){}
+  try{ return JSON.parse(localStorage.getItem('cajaOSF_pub')||'null'); }catch(e){ return null; }
+}
+async function vistaDesdePublicado(ced){
+  const pub = await cargarDatosPublicados(); if(!pub) return {sinDatos:true};
+  try{
+    const reg = pub.registros[await pubId(ced)]; if(!reg) return {v:null};
+    const pl = await crypto.subtle.decrypt({name:'AES-GCM', iv:b64Bytes(reg.iv)}, await pubClave(ced), b64Bytes(reg.ct));
+    const v = JSON.parse(new TextDecoder().decode(pl)); v.generado = pub.generado || v.generado; return {v};
+  }catch(e){ return {v:null}; }
+}
+/* ---- Pantallas ---- */
 function mostrarPortalLector(){
   let p = document.getElementById('portalLector');
   if(!p){ p = document.createElement('div'); p.id='portalLector'; p.className='no-print'; document.body.appendChild(p); }
@@ -4811,6 +4886,7 @@ function portalInicio(){
     <p style="color:var(--tinta-suave);margin:4px 0 0">Consulta para socios · solo lectura</p>
     <div class="portal-grid">
       <button class="portal-btn" onclick="portalReglamento()"><span class="pi">📘</span>Reglamento</button>
+      <button class="portal-btn" onclick="portalConsulta('aportes')"><span class="pi">🪙</span>Aportes de capital</button>
       <button class="portal-btn" onclick="portalConsulta('ahorros')"><span class="pi">💧</span>Ahorros</button>
       <button class="portal-btn" onclick="portalConsulta('creditos')"><span class="pi">🌱</span>Créditos</button>
     </div>
@@ -4820,7 +4896,7 @@ function portalInicio(){
 function portalReglamento(){ window.open('reglamento.pdf','_blank'); }
 function portalConsulta(tipo){
   const p = document.getElementById('portalLector'); p.scrollTop = 0;
-  const titulo = tipo==='ahorros' ? '💧 Mis ahorros' : '🌱 Mis créditos';
+  const titulo = {aportes:'🪙 Mis aportes de capital', ahorros:'💧 Mis ahorros', creditos:'🌱 Mis créditos'}[tipo];
   p.innerHTML = `<div class="portal-wrap portal-sub">
     <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px"><button class="btn btn-ghost btn-sm" onclick="portalInicio()">← Inicio</button><button class="btn btn-ghost btn-sm" onclick="cerrarSesion()">Salir</button></div>
     <h2 style="margin:0 0 4px">${titulo}</h2>
@@ -4833,50 +4909,63 @@ function portalConsulta(tipo){
   </div>`;
   setTimeout(()=>{ const i=document.getElementById('portalCedula'); if(i) i.focus(); },50);
 }
-function portalBuscar(tipo){
-  const so = socioPorCedula(document.getElementById('portalCedula').value);
+async function portalBuscar(tipo){
+  const ced = soloDigitos(document.getElementById('portalCedula').value);
   const out = document.getElementById('portalResultado');
-  if(!so){ out.innerHTML = '<div class="helptext" style="background:#FBEBD9">No encontramos esa cédula. Verifique el número e intente de nuevo.</div>'; return; }
-  out.innerHTML = `<div class="card" style="margin-bottom:12px"><strong style="font-size:17px">${esc(so.nombres)}</strong><div style="font-size:12.5px;color:var(--tinta-suave)">Cédula / N° de cuenta: ${esc(so.cedula)}</div></div>` + (tipo==='ahorros' ? portalHtmlAhorros(so) : portalHtmlCreditos(so));
+  if(!ced){ out.innerHTML = '<div class="helptext" style="background:#FBEBD9">Escriba su número de cédula.</div>'; return; }
+  out.innerHTML = '<p style="color:var(--tinta-suave)">Consultando…</p>';
+  let v = null;
+  if((DB.socios||[]).length){ const so = socioPorCedula(ced); if(so) v = vistaSocio(so); }
+  else {
+    const r = await vistaDesdePublicado(ced);
+    if(r.sinDatos){ out.innerHTML = '<div class="helptext" style="background:#FBEBD9">Todavía no hay datos disponibles. Conéctese a internet e intente de nuevo; si continúa, avise a la directiva.</div>'; return; }
+    v = r.v;
+  }
+  if(!v){ out.innerHTML = '<div class="helptext" style="background:#FBEBD9">No encontramos esa cédula. Verifique el número e intente de nuevo.</div>'; return; }
+  const f = v.generado ? new Date(v.generado).toLocaleString('es-EC',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
+  out.innerHTML = `<div class="card" style="margin-bottom:12px"><strong style="font-size:17px">${esc(v.nombre)}</strong><div style="font-size:12.5px;color:var(--tinta-suave)">Cédula / N° de cuenta: ${esc(v.cedula)}${f?` · Datos actualizados al ${f}`:''}</div></div>` + (tipo==='ahorros' ? portalHtmlAhorros(v) : (tipo==='aportes' ? portalHtmlAportes(v) : portalHtmlCreditos(v)));
 }
-function portalHtmlAhorros(so){
-  const r = resumenCuentaSocio(so.id);
-  if(!r.regs.length) return '<div class="empty">Este socio todavía no tiene cuenta de ahorro.</div>';
-  const movs = DB.ahorros.filter(a=>a.socioId===so.id).flatMap(a=>DB.movAhorros.filter(m=>m.ahorroId===a.id)).sort((x,y)=>String(y.fecha).localeCompare(String(x.fecha)));
+function portalHtmlAportes(v){
+  const a = v.aportes; if(!a || !a.lista.length) return '<div class="empty">Todavía no tiene aportes de capital registrados.</div>';
+  return `<div class="grid grid-3" style="margin-bottom:12px">
+      <div class="stat-card"><div class="lbl">Capital aportado</div><div class="val" style="font-size:22px">${fmt(a.total)}</div></div>
+      <div class="stat-card"><div class="lbl">Meta</div><div class="val" style="font-size:22px">${fmt(a.meta)}</div></div>
+      <div class="stat-card"><div class="lbl">Falta para la meta</div><div class="val" style="font-size:22px">${a.falta>0?fmt(a.falta):'Meta cumplida'}</div></div></div>
+    <h4 style="margin:10px 0 6px">Por rubro</h4>
+    <div class="table-wrap"><table><thead><tr><th>Rubro</th><th>Total</th></tr></thead><tbody>${a.porRubro.map(([r,t])=>`<tr><td>${esc(r)}</td><td>${fmt(t)}</td></tr>`).join('')}</tbody></table></div>
+    <h4 style="margin:14px 0 6px">Detalle de aportes</h4>
+    <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Rubro</th><th>Monto</th></tr></thead><tbody>${a.lista.map(x=>`<tr><td>${fmtDate(x.fecha)}</td><td>${esc(x.rubro)}</td><td>${fmt(x.monto)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+function portalHtmlAhorros(v){
+  const a = v.ahorros; if(!a || !a.existe) return '<div class="empty">Todavía no tiene cuenta de ahorro.</div>';
   return `<div class="grid grid-2" style="margin-bottom:12px">
-      <div class="stat-card"><div class="lbl">Ahorro voluntario</div><div class="val" style="font-size:22px">${fmt(r.volSaldo)}</div><div class="sub">Capital ${fmt(r.volCapital)} · interés ganado ${fmt(r.volInteres)}</div></div>
-      <div class="stat-card"><div class="lbl">Ahorro fijo</div><div class="val" style="font-size:22px">${fmt(r.fijoCapital)}</div><div class="sub">Interés ganado a hoy ${fmt(r.fijoInteres)}</div></div>
+      <div class="stat-card"><div class="lbl">Ahorro voluntario</div><div class="val" style="font-size:22px">${fmt(a.volSaldo)}</div><div class="sub">Capital ${fmt(a.volCapital)} · interés ganado ${fmt(a.volInteres)}</div></div>
+      <div class="stat-card"><div class="lbl">Ahorro fijo</div><div class="val" style="font-size:22px">${fmt(a.fijoCapital)}</div><div class="sub">Interés ganado a la fecha ${fmt(a.fijoInteres)}</div></div>
     </div>
     <h4 style="margin:10px 0 6px">Ahorros fijos</h4>
-    <div class="table-wrap"><table><thead><tr><th>Depósito</th><th>Fin del plazo</th><th>Capital</th><th>Interés a hoy</th><th>Estado</th></tr></thead><tbody>
-      ${r.fijos.map(x=>`<tr><td>${fmtDate(x.a.fechaApertura)}</td><td>${x.fin?fmtDate(x.fin):'—'}</td><td>${fmt(x.capital)}</td><td>${fmt(x.interesHoy)}</td><td>${x.vigente?'<span class="badge ok">Vigente</span>':'<span class="badge bad">Cumplido</span>'}</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">No tiene ahorros fijos.</td></tr>'}
+    <div class="table-wrap"><table><thead><tr><th>Depósito</th><th>Fin del plazo</th><th>Capital</th><th>Interés</th><th>Estado</th></tr></thead><tbody>
+      ${a.fijos.map(x=>`<tr><td>${fmtDate(x.ini)}</td><td>${x.fin?fmtDate(x.fin):'—'}</td><td>${fmt(x.capital)}</td><td>${fmt(x.interes)}</td><td>${x.vigente?'<span class="badge ok">Vigente</span>':'<span class="badge bad">Cumplido</span>'}</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--tinta-suave)">No tiene ahorros fijos.</td></tr>'}
     </tbody></table></div>
     <h4 style="margin:14px 0 6px">Movimientos</h4>
     <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Movimiento</th><th>Monto</th></tr></thead><tbody>
-      ${movs.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${ETIQ_MOV_AHORRO[m.tipo]||m.tipo}</td><td>${fmt(m.monto)}</td></tr>`).join('') || '<tr><td colspan="3" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
+      ${a.movs.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${ETIQ_MOV_AHORRO[m.tipo]||m.tipo}</td><td>${fmt(m.monto)}</td></tr>`).join('') || '<tr><td colspan="3" style="color:var(--tinta-suave)">Sin movimientos</td></tr>'}
     </tbody></table></div>`;
 }
-function portalHtmlCreditos(so){
-  const ETQ = {solicitado:'Solicitado', aprobado:'Aprobado', desembolsado:'Vigente', cancelado:'Pagado completo', novado:'Novado', rechazado:'Rechazado'};
-  const lista = DB.creditos.filter(c=>c.solicitanteId===so.id).sort((a,b)=>String(b.fechaDesembolso||b.fechaSolicitud||'').localeCompare(String(a.fechaDesembolso||a.fechaSolicitud||'')));
-  if(!lista.length) return '<div class="empty">Este socio no tiene créditos registrados.</div>';
-  return lista.map(c=>{
-    const entregado = ['desembolsado','cancelado','novado'].includes(c.estado);
-    const cap = entregado ? capitalPagadoCredito(c) : 0, inte = entregado ? round2(totalPagadoCredito(c)-cap) : 0;
-    const mora = entregado ? totalMoraCredito(c) : 0;
-    return `<div class="card" style="margin-bottom:14px">
-      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><strong>Crédito #${c.numero} · ${esc(textoDestino(c))}</strong><span class="badge ${c.estado==='cancelado'?'ok':(c.estado==='desembolsado'?'info':'neutral')}">${ETQ[c.estado]||c.estado}</span></div>
-      <div style="font-size:13px;color:var(--tinta-suave);margin:4px 0 8px">Monto ${fmt(c.monto)} · ${c.plazoMeses} meses · ${c.tasaInteres}% anual${c.fechaDesembolso?` · desembolsado ${fmtDate(c.fechaDesembolso)}`:''}</div>
-      ${entregado?`<div class="grid grid-4" style="margin-bottom:10px">
-        <div class="stat-card"><div class="lbl">Saldo pendiente</div><div class="val" style="font-size:17px">${c.estado==='desembolsado'?fmt(saldoPendienteCredito(c)):fmt(0)}</div></div>
-        <div class="stat-card"><div class="lbl">Capital pagado</div><div class="val" style="font-size:17px">${fmt(cap)}</div></div>
-        <div class="stat-card"><div class="lbl">Interés pagado</div><div class="val" style="font-size:17px">${fmt(inte)}</div></div>
-        <div class="stat-card"><div class="lbl">Mora pendiente</div><div class="val" style="font-size:17px">${fmt(mora)}</div></div></div>`:''}
-      ${entregado && c.tabla && c.tabla.length?`<div class="table-wrap"><table><thead><tr><th>Cuota</th><th>Vence</th><th>Valor</th><th>Estado</th></tr></thead><tbody>
-        ${c.tabla.map(t=>`<tr><td>${t.numero}</td><td>${fmtDate(t.fechaVenc)}</td><td>${fmt(t.cuota)}</td><td>${t.pagado?`<span class="badge ok">Pagada ${t.fechaPago?fmtDate(t.fechaPago):''}</span>`:(diasMora(t.fechaVenc)>0&&c.destino!=='estudiantil'?'<span class="badge bad">Vencida</span>':'<span class="badge neutral">Pendiente</span>')}</td></tr>`).join('')}
+function portalHtmlCreditos(v){
+  const ETQ = {solicitado:'Solicitado', aprobado:'Aprobado', desembolsado:'Vigente', cancelado:'Pagado completo', novado:'Novado'};
+  if(!v.creditos || !v.creditos.length) return '<div class="empty">Todavía no tiene créditos registrados.</div>';
+  return v.creditos.map(c=>`<div class="card" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><strong>Crédito #${c.numero} · ${esc(c.destino)}</strong><span class="badge ${c.estado==='cancelado'?'ok':(c.estado==='desembolsado'?'info':'neutral')}">${ETQ[c.estado]||c.estado}</span></div>
+      <div style="font-size:13px;color:var(--tinta-suave);margin:4px 0 8px">Monto ${fmt(c.monto)} · ${c.plazo} meses · ${c.tasa}% anual${c.fechaDesembolso?` · desembolsado ${fmtDate(c.fechaDesembolso)}`:''}</div>
+      ${c.entregado?`<div class="grid grid-4" style="margin-bottom:10px">
+        <div class="stat-card"><div class="lbl">Saldo pendiente</div><div class="val" style="font-size:17px">${fmt(c.saldo)}</div></div>
+        <div class="stat-card"><div class="lbl">Capital pagado</div><div class="val" style="font-size:17px">${fmt(c.capPagado)}</div></div>
+        <div class="stat-card"><div class="lbl">Interés pagado</div><div class="val" style="font-size:17px">${fmt(c.intPagado)}</div></div>
+        <div class="stat-card"><div class="lbl">Mora pendiente</div><div class="val" style="font-size:17px">${fmt(c.mora)}</div></div></div>`:''}
+      ${c.tabla.length?`<div class="table-wrap"><table><thead><tr><th>Cuota</th><th>Vence</th><th>Valor</th><th>Estado</th></tr></thead><tbody>
+        ${c.tabla.map(t=>`<tr><td>${t.n}</td><td>${fmtDate(t.venc)}</td><td>${fmt(t.cuota)}</td><td>${t.pagado?`<span class="badge ok">Pagada ${t.fechaPago?fmtDate(t.fechaPago):''}</span>`:(t.vencida?'<span class="badge bad">Vencida</span>':'<span class="badge neutral">Pendiente</span>')}</td></tr>`).join('')}
       </tbody></table></div>`:''}
-    </div>`;
-  }).join('');
+    </div>`).join('');
 }
 function mostrarAvisosInicio(){
   if(!puedeEditar()) return;
