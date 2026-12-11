@@ -235,6 +235,7 @@ body.solo-lectura .btn-danger, body.solo-lectura .solo-editor{display:none !impo
 .portal-btn .pi{font-size:44px;line-height:1}
 .portal-btn:active{transform:scale(.97)}
 .portal-sub{text-align:left}
+.portal-grid .portal-btn:last-child:nth-child(odd){grid-column:1/-1}
 @media(max-width:520px){.portal-grid{gap:10px}.portal-btn{font-size:14px;padding:18px 4px}.portal-btn .pi{font-size:38px}}
 #lecturaBanner{background:#3B7EA1;color:#fff;padding:9px 14px;text-align:center;font-size:13px;font-weight:700}
 </style>
@@ -4832,6 +4833,7 @@ function vistaSocio(so){
     aportes: { total:round2(totA), meta, falta:Math.max(0,round2(meta-totA)), porRubro: aportesPorRubro(so), lista: (so.aportes||[]).map(a=>({fecha:a.fecha, rubro:a.rubro||'Aporte en efectivo', monto:a.monto})).sort((x,y)=>String(y.fecha).localeCompare(String(x.fecha))) },
     ahorros: { existe:r.regs.length>0, volSaldo:r.volSaldo, volCapital:r.volCapital, volInteres:r.volInteres, fijoCapital:r.fijoCapital, fijoInteres:r.fijoInteres,
       fijos: r.fijos.map(x=>({ini:x.a.fechaApertura, fin:x.fin, capital:x.capital, interes:x.interesHoy, vigente:x.vigente})), movs },
+    multas: DB.multas.filter(m=>m.socioId===so.id).sort((a,b)=>String(b.fecha).localeCompare(String(a.fecha))).map(m=>({fecha:m.fecha, tipo:(TIPO_MULTA_INFO[m.tipo]||{label:m.tipo}).label, art:(TIPO_MULTA_INFO[m.tipo]||{}).art||'', motivo:m.motivo||'', monto:m.monto, pagada:!!m.pagada, justificada:!!m.justificada})),
     creditos: DB.creditos.filter(c=>c.solicitanteId===so.id && c.estado!=='rechazado').sort((a,b)=>String(b.fechaDesembolso||b.fechaSolicitud||'').localeCompare(String(a.fechaDesembolso||a.fechaSolicitud||''))).map(c=>{
       const ent = ['desembolsado','cancelado','novado'].includes(c.estado);
       const cap = ent ? capitalPagadoCredito(c) : 0;
@@ -4898,6 +4900,7 @@ function portalInicio(){
       <button class="portal-btn" onclick="portalConsulta('aportes')"><span class="pi">🪙</span>Aportes de capital</button>
       <button class="portal-btn" onclick="portalConsulta('ahorros')"><span class="pi">💧</span>Ahorros</button>
       <button class="portal-btn" onclick="portalConsulta('creditos')"><span class="pi">🌱</span>Créditos</button>
+      <button class="portal-btn" onclick="portalConsulta('multas')"><span class="pi">⚖️</span>Multas y asambleas</button>
     </div>
     <button class="btn btn-ghost" onclick="cerrarSesion()">Salir</button>
   </div>`;
@@ -4905,7 +4908,7 @@ function portalInicio(){
 function portalReglamento(){ window.open('reglamento.pdf','_blank'); }
 function portalConsulta(tipo){
   const p = document.getElementById('portalLector'); p.scrollTop = 0;
-  const titulo = {aportes:'🪙 Mis aportes de capital', ahorros:'💧 Mis ahorros', creditos:'🌱 Mis créditos'}[tipo];
+  const titulo = {aportes:'🪙 Mis aportes de capital', ahorros:'💧 Mis ahorros', creditos:'🌱 Mis créditos', multas:'⚖️ Mis multas y asambleas'}[tipo];
   p.innerHTML = `<div class="portal-wrap portal-sub">
     <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px"><button class="btn btn-ghost btn-sm" onclick="portalInicio()">← Inicio</button><button class="btn btn-ghost btn-sm" onclick="cerrarSesion()">Salir</button></div>
     <h2 style="margin:0 0 4px">${titulo}</h2>
@@ -4932,7 +4935,7 @@ async function portalBuscar(tipo){
   }
   if(!v){ out.innerHTML = '<div class="helptext" style="background:#FBEBD9">No encontramos esa cédula. Verifique el número e intente de nuevo.</div>'; return; }
   const f = v.generado ? new Date(v.generado).toLocaleString('es-EC',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
-  out.innerHTML = `<div class="card" style="margin-bottom:12px"><strong style="font-size:17px">${esc(v.nombre)}</strong><div style="font-size:12.5px;color:var(--tinta-suave)">Cédula / N° de cuenta: ${esc(v.cedula)}${f?` · Datos actualizados al ${f}`:''}</div></div>` + (tipo==='ahorros' ? portalHtmlAhorros(v) : (tipo==='aportes' ? portalHtmlAportes(v) : portalHtmlCreditos(v)));
+  out.innerHTML = `<div class="card" style="margin-bottom:12px"><strong style="font-size:17px">${esc(v.nombre)}</strong><div style="font-size:12.5px;color:var(--tinta-suave)">Cédula / N° de cuenta: ${esc(v.cedula)}${f?` · Datos actualizados al ${f}`:''}</div></div>` + (tipo==='ahorros' ? portalHtmlAhorros(v) : (tipo==='aportes' ? portalHtmlAportes(v) : (tipo==='multas' ? portalHtmlMultas(v) : portalHtmlCreditos(v))));
 }
 function portalHtmlAportes(v){
   const a = v.aportes; if(!a || !a.lista.length) return '<div class="empty">Todavía no tiene aportes de capital registrados.</div>';
@@ -4944,6 +4947,17 @@ function portalHtmlAportes(v){
     <div class="table-wrap"><table><thead><tr><th>Rubro</th><th>Total</th></tr></thead><tbody>${a.porRubro.map(([r,t])=>`<tr><td>${esc(r)}</td><td>${fmt(t)}</td></tr>`).join('')}</tbody></table></div>
     <h4 style="margin:14px 0 6px">Detalle de aportes</h4>
     <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Rubro</th><th>Monto</th></tr></thead><tbody>${a.lista.map(x=>`<tr><td>${fmtDate(x.fecha)}</td><td>${esc(x.rubro)}</td><td>${fmt(x.monto)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+function portalHtmlMultas(v){
+  if(!v.multas) return '<div class="helptext" style="background:#FBEBD9">Esta información todavía no está publicada. Consulte con la directiva.</div>';
+  if(!v.multas.length) return '<div class="empty">No tiene multas registradas. ✔</div>';
+  const pend = round2(v.multas.filter(m=>!m.pagada && !m.justificada).reduce((a,m)=>a+Number(m.monto),0)), pag = round2(v.multas.filter(m=>m.pagada).reduce((a,m)=>a+Number(m.monto),0));
+  return `<div class="grid grid-2" style="margin-bottom:12px">
+      <div class="stat-card ${pend>0?'warn':''}"><div class="lbl">Multas pendientes de pago</div><div class="val" style="font-size:22px">${fmt(pend)}</div></div>
+      <div class="stat-card"><div class="lbl">Multas ya pagadas</div><div class="val" style="font-size:22px">${fmt(pag)}</div></div></div>
+    <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Sanción (reglamento)</th><th>Motivo</th><th>Valor</th><th>Estado</th></tr></thead><tbody>
+      ${v.multas.map(m=>`<tr><td>${fmtDate(m.fecha)}</td><td>${esc(m.tipo)}${m.art?`<div style="font-size:11px;color:var(--tinta-suave)">${esc(m.art)}</div>`:''}</td><td style="font-size:12.5px">${esc(m.motivo||'—')}</td><td>${fmt(m.monto)}</td><td>${m.justificada?'<span class="badge neutral">Justificada</span>':(m.pagada?'<span class="badge ok">Pagada</span>':'<span class="badge bad">Pendiente</span>')}</td></tr>`).join('')}
+    </tbody></table></div>`;
 }
 function portalHtmlAhorros(v){
   const a = v.ahorros; if(!a || !a.existe) return '<div class="empty">Todavía no tiene cuenta de ahorro.</div>';
