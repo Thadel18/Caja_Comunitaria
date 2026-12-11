@@ -219,6 +219,14 @@ textarea{resize:vertical;min-height:70px}
 @keyframes parpadeo{0%,100%{opacity:1}50%{opacity:.35}}
 .alarma-on{animation:parpadeo 1s infinite}
 body.solo-lectura .btn-danger, body.solo-lectura .solo-editor{display:none !important}
+#inicioEditor{position:fixed;inset:0;z-index:90;background:linear-gradient(180deg,var(--crema) 0%,var(--verde-100) 100%);overflow-y:auto;display:none}
+.menu-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:20px 0}
+.menu-btn{background:#fff;border:2px solid var(--verde-500);border-radius:16px;padding:16px 6px;cursor:pointer;font-weight:800;font-size:13px;color:var(--verde-900);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;box-shadow:0 3px 10px rgba(0,0,0,.07);font-family:inherit;min-height:96px}
+.menu-btn .pi{font-size:32px;line-height:1}
+.menu-btn:active{transform:scale(.97)}
+.menu-btn.ok{border-color:var(--verde-500)}
+.menu-btn.mal{border-color:#B5473A;background:#FBE9E5;color:#8a2d22}
+@media(max-width:700px){.menu-grid{grid-template-columns:repeat(3,1fr);gap:8px}.menu-btn{font-size:12px;padding:12px 4px;min-height:88px}.menu-btn .pi{font-size:28px}}
 #portalLector{position:fixed;inset:0;z-index:400;background:linear-gradient(180deg,var(--crema) 0%,var(--verde-100) 100%);overflow-y:auto;display:none}
 .portal-wrap{max-width:760px;margin:0 auto;padding:22px 16px 40px;text-align:center}
 .portal-logo{width:200px;max-width:60vw;height:auto;margin:6px auto 4px;display:block}
@@ -276,7 +284,7 @@ body.solo-lectura .btn-danger, body.solo-lectura .solo-editor{display:none !impo
   <div style="flex:1;min-width:0;display:flex;flex-direction:column">
     <div class="mobile-top">
       <button class="hamburger" onclick="openSidebar()">☰</button>
-      <div class="brand2"><img src="logo.png" alt="Logo" style="width:24px;height:24px;object-fit:contain"> Caja OSF</div>
+      <div class="brand2" onclick="mostrarInicioEditor()" style="cursor:pointer"><img src="logo.png" alt="Logo" style="width:24px;height:24px;object-fit:contain"> Caja OSF</div>
       <div style="display:flex;align-items:center;gap:10px">
         <span id="alarmaMobile" class="alarma-on" onclick="openAlarmaBalance()" style="display:none;cursor:pointer;font-size:20px" title="El balance no cuadra">🚨</span>
         <button id="syncNowBtnMobile" class="btn btn-gold btn-sm" style="padding:6px 10px" onclick="sincronizarInteligente()" title="Sincronizar">🔄</button>
@@ -488,9 +496,9 @@ const TABS = [
 
 function renderNav(){
   const nav = document.getElementById('navTabs');
-  nav.innerHTML = TABS.map(t=>`<button class="${t.id===currentTab?'active':''}" onclick="goTab('${t.id}')"><span class="icon">${t.icon}</span> ${t.label}</button>`).join('');
+  nav.innerHTML = `<button onclick="mostrarInicioEditor()"><span class="icon">🧭</span> Menú principal</button>` + TABS.map(t=>`<button class="${t.id===currentTab?'active':''}" onclick="goTab('${t.id}')"><span class="icon">${t.icon}</span> ${t.label}</button>`).join('');
 }
-function goTab(id){ currentTab = id; closeSidebar(); render(); window.scrollTo(0,0); }
+function goTab(id){ currentTab = id; ocultarInicioEditor(); closeSidebar(); render(); window.scrollTo(0,0); }
 function openSidebar(){ document.getElementById('sidebar').classList.add('open'); document.getElementById('overlay').classList.add('show'); }
 function closeSidebar(){ document.getElementById('sidebar').classList.remove('open'); document.getElementById('overlay').classList.remove('show'); }
 
@@ -3781,6 +3789,7 @@ function actualizarAlarmaBalance(){
   const box = document.getElementById('alarmaBox');
   if(box){ box.className = on ? 'alarma-on' : ''; box.textContent = on ? `🚨 Balance NO cuadra (${r.fallos.length})` : '✅ Balance cuadrado'; box.style.background = on ? '#B5473A' : 'rgba(255,255,255,.08)'; }
   const mob = document.getElementById('alarmaMobile'); if(mob) mob.style.display = on ? 'inline-block' : 'none';
+  try{ actualizarTileAlarmaInicio(); }catch(e){}
 }
 function openAlarmaBalance(){
   const r = revisarBalance(); window._alarma = r;
@@ -4990,12 +4999,39 @@ function mostrarAvisosInicio(){
     <div style="margin-top:8px"><button class="btn btn-gold btn-sm" onclick="closeModal();goTab('fondos');openAplicarInicioDesgravamen()">Revisar y corregir</button></div></div>`;
   showModal('Revisión al abrir la app', 'Se encontraron datos que conviene corregir.', html, null, true);
 }
+/* ================= MENÚ PRINCIPAL DEL EDITOR: logo + iconos de todas las secciones ================= */
+function mostrarInicioEditor(){
+  let p = document.getElementById('inicioEditor');
+  if(!p){ p = document.createElement('div'); p.id='inicioEditor'; p.className='no-print'; document.body.appendChild(p); }
+  closeSidebar();
+  p.innerHTML = `<div class="portal-wrap" style="max-width:900px">
+    <img class="portal-logo" src="logo-caja.png" alt="Caja de Ahorro y Crédito Omaguas San Francisco">
+    <p style="color:var(--tinta-suave);margin:4px 0 0">${SESION&&SESION.usuario?`👤 ${esc(SESION.usuario)} · `:''}Administración de la caja</p>
+    <div class="menu-grid">
+      ${TABS.map(t=>`<button class="menu-btn" onclick="goTab('${t.id}')"><span class="pi">${t.icon}</span>${t.label}</button>`).join('')}
+      <button class="menu-btn ok" id="menuAlarma" onclick="openAlarmaBalance()"><span class="pi">✅</span><span id="menuAlarmaTxt">Balance cuadrado</span></button>
+      <button class="menu-btn" onclick="sincronizarInteligente()"><span class="pi">🔄</span>Sincronizar</button>
+      <button class="menu-btn" onclick="cerrarSesion()"><span class="pi">🚪</span>Salir</button>
+    </div>
+  </div>`;
+  p.style.display = 'block'; p.scrollTop = 0;
+  actualizarTileAlarmaInicio();
+}
+function ocultarInicioEditor(){ const p = document.getElementById('inicioEditor'); if(p) p.style.display = 'none'; }
+function actualizarTileAlarmaInicio(){
+  const b = document.getElementById('menuAlarma'); if(!b || !window._alarma) return;
+  const n = window._alarma.fallos.length, on = n>0;
+  b.className = 'menu-btn ' + (on?'mal':'ok');
+  b.querySelector('.pi').textContent = on ? '🚨' : '✅';
+  document.getElementById('menuAlarmaTxt').textContent = on ? `Balance NO cuadra (${n})` : 'Balance cuadrado';
+}
 function arrancarApp(){
   aplicarModoSesion();
   if(!puedeEditar()){ mostrarPortalLector(); return; }
   try{ const p = document.getElementById('portalLector'); if(p) p.style.display='none'; }catch(e){}
   if(puedeEditar()){ try{ const _ap = sincronizarAportesDesgravamen(DB); if(_ap.length){ window._avisoAportes = (window._avisoAportes||[]).concat(_ap); saveDB(); } }catch(e){} }
   render();
+  mostrarInicioEditor();
   setTimeout(()=>{ try{ mostrarAvisosInicio(); }catch(e){} }, 400);
   setInterval(()=>{ refrescarBalanceSiVisible(); actualizarAlarmaBalance(); }, 60000);
   updateConnStatus();
