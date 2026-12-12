@@ -440,6 +440,7 @@ function loadDB(){
       parsed.capitalComunitario = normalizarCapitalComunitario(parsed.capitalComunitario);
       parsed.waLog = Array.isArray(parsed.waLog) ? parsed.waLog : [];
       parsed.asambleas = Array.isArray(parsed.asambleas) ? parsed.asambleas : [];
+      parsed.egresos = Array.isArray(parsed.egresos) ? parsed.egresos : [];
       parsed.usuarios = Array.isArray(parsed.usuarios) ? parsed.usuarios : [];
       { const _c = sincronizarSaldosFondos(parsed); if(_c.length) window._avisoFondos = (window._avisoFondos||[]).concat(_c); }
       parsed.capitalizacionesMora = Array.isArray(parsed.capitalizacionesMora) ? parsed.capitalizacionesMora : [];
@@ -449,7 +450,7 @@ function loadDB(){
       return parsed;
     }
   }catch(e){ console.error('Error cargando datos', e); }
-  return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), waLog: [], asambleas: [], config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
+  return { socios:[], creditos:[], ahorros:[], movAhorros:[], multas:[], fondos:{social:0,desgravamen:0,riesgos:0}, fondosMovimientos:[], capitalComunitario: capitalComunitarioPorDefecto(), waLog: [], asambleas: [], egresos: [], config: Object.assign({},CFG_DEFAULT), ultimaModificacion: new Date().toISOString() };
 }
 function revertirPorLectura(){
   DB = loadDB();
@@ -488,6 +489,7 @@ const TABS = [
   {id:'whatsapp', label:'Mensajes WhatsApp', icon:'💬'},
   {id:'archivo', label:'Reglamento y Actas', icon:'📚'},
   {id:'fondos', label:'Fondos', icon:'💰'},
+  {id:'egresos', label:'Egresos', icon:'🧾'},
   {id:'mora', label:'Mora cobrada', icon:'💸'},
   {id:'documentos', label:'Documentos', icon:'📄'},
   {id:'config', label:'Configuración', icon:'⚙️'},
@@ -920,6 +922,7 @@ function render(){
     historial: renderHistorialCreditos,
     multas: renderMultas,
     fondos: renderFondos,
+    egresos: renderEgresos,
     mora: renderMoraCobrada,
     balance: renderBalance,
     whatsapp: renderWhatsApp,
@@ -1507,6 +1510,7 @@ function calcularSaldoDisponible(){
   items.push({label:'Mora cobrada destinada al fondo de crédito (50%)', valor: moraCobradaParaFondoCredito(), signo:1});
   if(ajuste) items.push({label:'Ajuste manual (saldo inicial / otros)', valor: Math.abs(ajuste), signo: ajuste>=0?1:-1});
   items.push({label:'Capital prestado que aún no se ha cobrado', valor: capitalPrestadoPendiente(), signo:-1});
+  if(totalEgresosGenerales()>0) items.push({label:'Egresos pagados del saldo general (gastos de la caja)', valor: totalEgresosGenerales(), signo:-1});
   const total = round2(items.reduce((a,i)=>a+i.signo*i.valor,0));
   return {items, total};
 }
@@ -1521,8 +1525,9 @@ function cuadreCapitalTotal(){
   const ajuste = Number(DB.config.saldoAjusteManual)||0;
   const comExcluido = round2(capCom - capitalComunitarioParaSaldo());
   const colocadoDisponible = round2(cartera + saldo);
-  const calculado = round2(colocadoDisponible - plazo - interesCob - mora50 - ajuste + comExcluido);
-  return { capSoc, capCom, capTotal, cartera, saldo, plazo, interesCob, mora50, ajuste, comExcluido, colocadoDisponible, calculado, diferencia: round2(capTotal - calculado) };
+  const egrGen = totalEgresosGenerales();
+  const calculado = round2(colocadoDisponible - plazo - interesCob - mora50 - ajuste + comExcluido + egrGen);
+  return { egrGen, capSoc, capCom, capTotal, cartera, saldo, plazo, interesCob, mora50, ajuste, comExcluido, colocadoDisponible, calculado, diferencia: round2(capTotal - calculado) };
 }
 function openCapitalTotalDetalle(){
   const q = cuadreCapitalTotal();
@@ -1545,6 +1550,7 @@ function openCapitalTotalDetalle(){
       ${fila('Mora cobrada destinada al fondo de crédito (50%)', q.mora50, '－')}
       ${q.ajuste ? fila('Ajuste manual del saldo', Math.abs(q.ajuste), q.ajuste>0?'－':'＋') : ''}
       ${q.comExcluido ? fila('Capital comunitario que no cuenta para créditos (ej.: bienes)', q.comExcluido, '＋') : ''}
+      ${q.egrGen ? fila('Gastos de la caja pagados del saldo general (ya restados del saldo)', q.egrGen, '＋') : ''}
       ${fila('CAPITAL TOTAL según los movimientos', q.calculado, '＝', true)}
     </tbody></table></div>
     <div class="helptext" style="margin-top:12px;${cuadra?'':'background:#FBEBD9'}">${cuadra?'✔ El capital total <strong>cuadra</strong> con los créditos en movimiento y el saldo existente al día.':`⚠️ Hay una diferencia de ${fmt(q.diferencia)}.`}
@@ -2664,6 +2670,7 @@ function efectoMovFondo(m){ return m.tipo==='egreso' ? -Number(m.monto) : Number
 function refrescarTrasFondo(){ try{ render(); }catch(e){} }
 function editarMovimientoFondo(id){
   const m = (DB.fondosMovimientos||[]).find(x=>x.id===id); if(!m) return;
+  if(/^egr:/.test(m.ref||'')){ toast('Este gasto se registró en la pestaña Egresos: edítelo desde allí','err'); return; }
   showModal(`Corregir movimiento — ${FONDO_NOMBRES[m.fondo]}`, 'Cambie el valor o el detalle para corregir un error. El saldo del fondo se ajusta solo.', `
     <form id="fmEditForm">
       <div class="grid grid-2">
@@ -2687,6 +2694,7 @@ function editarMovimientoFondo(id){
 }
 function eliminarMovimientoFondo(id){
   const m = (DB.fondosMovimientos||[]).find(x=>x.id===id); if(!m) return;
+  if(/^egr:/.test(m.ref||'')){ toast('Este gasto se registró en la pestaña Egresos: elimínelo desde allí','err'); return; }
   if(!confirm(`¿Eliminar este movimiento de ${FONDO_NOMBRES[m.fondo]} por ${fmt(m.monto)}${m.concepto?' ('+m.concepto+')':''}?\n\nEl saldo del fondo se ajustará solo.`)) return;
   const credAp = creditoDeAporteDesgravamen(m);
   DB.fondos[m.fondo] = round2((DB.fondos[m.fondo]||0) - efectoMovFondo(m));
@@ -3141,6 +3149,7 @@ function renderBalance(main){
       <p class="hint">Asambleas registradas en ${m.anio}: ${m.asambleasAnio.length}${m.asistenciaProm!==null?` · asistencia promedio ${m.asistenciaProm}%`:''}</p>
       <p class="hint">Multas cobradas en ${m.anio}: ${fmt(m.multasCobradasAnio)} · Pendientes de cobro: ${fmt(m.multasPendientes)}</p></div>
     </div>
+    ${(()=>{ const eg = (DB.egresos||[]).filter(e=>String(e.fecha).slice(0,4)===String(m.anio)).sort((a,b)=>String(a.fecha).localeCompare(String(b.fecha))); if(!eg.length) return ''; return `<div class="card" style="margin-top:16px"><h4 style="margin:0 0 8px">🧾 Egresos (gastos) de la caja en ${m.anio}</h4><div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Categoría</th><th>Detalle</th><th>Se pagó de</th><th>Monto</th></tr></thead><tbody>${eg.map(e=>`<tr><td>${fmtDate(e.fecha)}</td><td>${esc(e.categoria)}</td><td>${esc(e.concepto)}</td><td>${e.origen==='social'?'Fondo Social':'Saldo general'}</td><td>${fmt(e.monto)}</td></tr>`).join('')}<tr><td colspan="4"><strong>Total</strong></td><td><strong>${fmt(sumar(eg.map(e=>e.monto)))}</strong></td></tr></tbody></table></div></div>`; })()}
     <div class="card" style="margin-top:16px"><h4 style="margin:0 0 8px">💚 Apoyo a la comunidad con el Fondo Social en ${m.anio}</h4>
       ${m.apoyosSociales.length?`<div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Concepto</th><th>Monto</th></tr></thead><tbody>${m.apoyosSociales.map(x=>`<tr><td>${fmtDate(x.fecha)}</td><td>${esc(x.concepto||'—')}</td><td>${fmt(x.monto)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="empty">Todavía no se han registrado egresos del Fondo Social en este año. Se registran en la pestaña "Fondos".</p>'}
     </div>
@@ -3673,6 +3682,120 @@ function openAhorroFijoDetalle(){
     <p class="hint">Interés estimado: depósito × 3% anual × tiempo. Mientras el depósito está vigente suma al saldo disponible para créditos; al cumplirse el plazo deja de contarse porque el socio puede retirarlo.</p>
   `, null, true);
   document.getElementById('modalInner').style.maxWidth = '860px';
+}
+
+/* ================= EGRESOS GENERALES: gastos de la caja (saldo general o Fondo Social) ================= */
+const CATEGORIAS_EGRESO = ['Gastos administrativos','Útiles de oficina y papelería','Impresiones y copias','Transporte y movilización','Alimentación / refrigerio (asambleas y reuniones)','Servicios básicos (luz, agua, internet, teléfono)','Honorarios / pago de servicios','Mantenimiento y reparaciones','Capacitación y talleres','Apoyo social a socios o comunidad','Comisiones y gastos bancarios','Otros'];
+const FORMAS_PAGO_EGRESO = ['Efectivo','Transferencia','Cheque','Otro'];
+function totalEgresosGenerales(){ return round2((DB.egresos||[]).filter(e=>e.origen!=='social').reduce((a,e)=>a+Number(e.monto),0)); }
+function totalEgresosFondoSocial(){ return round2((DB.egresos||[]).filter(e=>e.origen==='social').reduce((a,e)=>a+Number(e.monto),0)); }
+function origenEgresoTxt(e){ return e.origen==='social' ? 'Fondo Social' : 'Saldo general'; }
+function quitarEfectoEgreso(e){
+  const mv = (DB.fondosMovimientos||[]).find(m=>m.ref==='egr:'+e.id);
+  if(mv){ DB.fondos[mv.fondo] = round2((DB.fondos[mv.fondo]||0) - efectoMovFondo(mv)); DB.fondosMovimientos = DB.fondosMovimientos.filter(x=>x!==mv); }
+}
+function aplicarEfectoEgreso(e){
+  if(e.origen==='social') registrarMovimientoFondo('social','egreso', e.monto, `Egreso: ${e.categoria} — ${e.concepto}`, null, {fecha:e.fecha, beneficiario:e.beneficiario, ref:'egr:'+e.id});
+}
+function renderEgresos(main){
+  const anioAct = String(new Date().getFullYear());
+  const anios = [...new Set((DB.egresos||[]).map(e=>String(e.fecha).slice(0,4)).concat([anioAct]))].sort().reverse();
+  const delAnio = (DB.egresos||[]).filter(e=>String(e.fecha).slice(0,4)===anioAct);
+  main.innerHTML = `
+    <div class="topbar">
+      <div><h2>Egresos</h2><p class="desc">Registro de todos los gastos de la caja. Cada egreso se paga del <strong>saldo general</strong> (resta del saldo disponible) o del <strong>Fondo Social</strong> (resta del fondo), según lo que se marque.</p></div>
+      <button class="btn btn-primary solo-editor" onclick="openEgresoForm()">+ Registrar egreso</button>
+    </div>
+    <div class="grid grid-4" style="margin-bottom:16px">
+      <div class="stat-card"><div class="lbl">Total de egresos</div><div class="val">${fmt(sumar((DB.egresos||[]).map(e=>e.monto)))}</div><div class="sub">${(DB.egresos||[]).length} registro(s)</div></div>
+      <div class="stat-card"><div class="lbl">Pagados del saldo general</div><div class="val">${fmt(totalEgresosGenerales())}</div><div class="sub">Saldo disponible hoy: ${fmt(calcularSaldoDisponible().total)}</div></div>
+      <div class="stat-card"><div class="lbl">Pagados del Fondo Social</div><div class="val">${fmt(totalEgresosFondoSocial())}</div><div class="sub">Saldo del fondo hoy: ${fmt(DB.fondos.social)}</div></div>
+      <div class="stat-card"><div class="lbl">Egresos de ${anioAct}</div><div class="val">${fmt(sumar(delAnio.map(e=>e.monto)))}</div><div class="sub">${delAnio.length} registro(s)</div></div>
+    </div>
+    <div class="searchbar" style="display:flex;gap:8px;flex-wrap:wrap">
+      <input id="egSearch" style="flex:1;min-width:180px" placeholder="Buscar por detalle, beneficiario o comprobante..." value="${esc(window._egQ||'')}" oninput="window._egQ=this.value;renderEgresosTabla()">
+      <select id="egOrigen" onchange="renderEgresosTabla()"><option value="todos">Todos los orígenes</option><option value="general">Saldo general</option><option value="social">Fondo Social</option></select>
+      <select id="egCat" onchange="renderEgresosTabla()"><option value="todas">Todas las categorías</option>${CATEGORIAS_EGRESO.map(c=>`<option>${esc(c)}</option>`).join('')}</select>
+      <select id="egAnio" onchange="renderEgresosTabla()"><option value="todos">Todos los años</option>${anios.map(a=>`<option>${a}</option>`).join('')}</select>
+    </div>
+    <div id="egresosWrap"></div>`;
+  renderEgresosTabla();
+}
+function renderEgresosTabla(){
+  const wrap = document.getElementById('egresosWrap'); if(!wrap) return;
+  const q = normTxt(window._egQ||''); const fo = document.getElementById('egOrigen').value, fc = document.getElementById('egCat').value, fa = document.getElementById('egAnio').value;
+  const lista = (DB.egresos||[]).filter(e=>(fo==='todos'||(fo==='social'?e.origen==='social':e.origen!=='social')) && (fc==='todas'||e.categoria===fc) && (fa==='todos'||String(e.fecha).slice(0,4)===fa)
+    && (!q || normTxt([e.concepto,e.beneficiario,e.comprobante,e.categoria,e.observaciones].join(' ')).includes(q))).sort((a,b)=>String(b.fecha).localeCompare(String(a.fecha))||(b.numero||0)-(a.numero||0));
+  if(!lista.length){ wrap.innerHTML = '<div class="empty"><div class="big">🧾</div>No hay egresos con este filtro. Use "+ Registrar egreso".</div>'; return; }
+  wrap.innerHTML = `<div class="table-wrap"><table><thead><tr><th>N°</th><th>Fecha</th><th>Categoría</th><th>Detalle</th><th>Beneficiario</th><th>Comprobante</th><th>Se pagó de</th><th>Monto</th><th></th></tr></thead><tbody>
+    ${lista.map(e=>`<tr><td>${e.numero||''}</td><td>${fmtDate(e.fecha)}</td><td style="font-size:12.5px">${esc(e.categoria)}</td><td>${esc(e.concepto)}${e.observaciones?`<div style="font-size:11px;color:var(--tinta-suave)">${esc(e.observaciones)}</div>`:''}</td><td>${esc(e.beneficiario||'—')}</td><td>${esc(e.comprobante||'—')}<div style="font-size:11px;color:var(--tinta-suave)">${esc(e.formaPago||'')}</div></td>
+      <td><span class="badge ${e.origen==='social'?'info':'neutral'}">${origenEgresoTxt(e)}</span></td><td><strong>${fmt(e.monto)}</strong></td>
+      <td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="genComprobanteEgreso('${e.id}')">📄</button> <button class="btn btn-sm btn-ghost solo-editor" onclick="openEgresoForm('${e.id}')">✏️</button> <button class="btn btn-sm btn-danger" onclick="eliminarEgreso('${e.id}')">🗑️</button></td></tr>`).join('')}
+    <tr><td colspan="7"><strong>Total (${lista.length})</strong></td><td colspan="2"><strong>${fmt(sumar(lista.map(e=>e.monto)))}</strong></td></tr>
+  </tbody></table></div>`;
+}
+function openEgresoForm(id){
+  const e = id ? (DB.egresos||[]).find(x=>x.id===id) : null;
+  const sg = calcularSaldoDisponible().total + ((e && e.origen!=='social') ? Number(e.monto) : 0);
+  const sf = (DB.fondos.social||0) + ((e && e.origen==='social') ? Number(e.monto) : 0);
+  const v = e || {fecha:todayISO(), categoria:CATEGORIAS_EGRESO[0], concepto:'', beneficiario:'', comprobante:'', formaPago:'Efectivo', monto:'', origen:'general', observaciones:''};
+  showModal(e?`Editar egreso N° ${e.numero||''}`:'Registrar egreso', 'Anote el gasto con su respaldo. Al guardar, el valor se resta del saldo general o del Fondo Social, según lo que elija.', `
+    <form id="egForm">
+      <div class="grid grid-2">
+        <div class="field"><label>Fecha del gasto *</label><input type="date" name="fecha" required value="${esc(v.fecha)}"></div>
+        <div class="field"><label>Monto (US$) *</label><input type="number" step="0.01" min="0.01" name="monto" required value="${esc(v.monto)}"></div>
+        <div class="field"><label>Categoría *</label><select name="categoria">${CATEGORIAS_EGRESO.map(c=>`<option ${c===v.categoria?'selected':''}>${esc(c)}</option>`).join('')}</select></div>
+        <div class="field"><label>Forma de pago</label><select name="formaPago">${FORMAS_PAGO_EGRESO.map(c=>`<option ${c===v.formaPago?'selected':''}>${c}</option>`).join('')}</select></div>
+      </div>
+      <div class="field"><label>Detalle: ¿en qué se gastó? *</label><input name="concepto" required value="${esc(v.concepto)}" placeholder="Ej: refrigerio asamblea de diciembre"></div>
+      <div class="grid grid-2">
+        <div class="field"><label>Beneficiario / proveedor (a quién se pagó)</label><input name="beneficiario" value="${esc(v.beneficiario)}"></div>
+        <div class="field"><label>N° de factura o comprobante</label><input name="comprobante" value="${esc(v.comprobante)}"></div>
+      </div>
+      <div class="field"><label>¿De dónde se paga este egreso? *</label>
+        <select name="origen"><option value="general" ${v.origen!=='social'?'selected':''}>Saldo general (disponible ${fmt(sg)})</option><option value="social" ${v.origen==='social'?'selected':''}>Fondo Social (disponible ${fmt(sf)})</option></select></div>
+      <div class="field"><label>Observaciones</label><input name="observaciones" value="${esc(v.observaciones||'')}"></div>
+    </form>`, ()=>{
+    const d = Object.fromEntries(new FormData(document.getElementById('egForm')).entries());
+    const monto = round2(Number(d.monto)||0);
+    if(monto<=0){ toast('Escriba un monto válido','err'); return false; }
+    if(!d.concepto.trim()){ toast('Escriba el detalle del gasto','err'); return false; }
+    if(d.origen==='social' && monto > sf + 0.004){ toast(`El Fondo Social solo tiene ${fmt(sf)} disponibles`,'err'); return false; }
+    if(d.origen!=='social' && monto > sg + 0.004){ toast(`El saldo general solo tiene ${fmt(sg)} disponibles`,'err'); return false; }
+    let r = e;
+    if(r){ quitarEfectoEgreso(r); }
+    else { r = {id:uid('eg'), numero: Math.max(0,...(DB.egresos||[]).map(x=>x.numero||0))+1, registradoPor: (SESION&&SESION.usuario)||''}; DB.egresos.push(r); }
+    Object.assign(r, {fecha:d.fecha, monto, categoria:d.categoria, formaPago:d.formaPago, concepto:d.concepto.trim(), beneficiario:(d.beneficiario||'').trim(), comprobante:(d.comprobante||'').trim(), origen:d.origen==='social'?'social':'general', observaciones:(d.observaciones||'').trim()});
+    aplicarEfectoEgreso(r);
+    saveDB(); toast('Egreso registrado'); renderEgresos(document.getElementById('mainContent')); setTimeout(()=>genComprobanteEgreso(r.id),50); return true;
+  });
+}
+function eliminarEgreso(id){
+  const e = (DB.egresos||[]).find(x=>x.id===id); if(!e) return;
+  if(!confirm(`¿Eliminar el egreso N° ${e.numero||''} por ${fmt(e.monto)} (${e.concepto})?\n\nEl valor vuelve al ${origenEgresoTxt(e).toLowerCase()}.`)) return;
+  quitarEfectoEgreso(e);
+  DB.egresos = DB.egresos.filter(x=>x.id!==id);
+  saveDB(); toast('Egreso eliminado'); renderEgresos(document.getElementById('mainContent'));
+}
+function genComprobanteEgreso(id){
+  const e = (DB.egresos||[]).find(x=>x.id===id); if(!e) return;
+  printDoc(`<div class="doc-page compacto">
+    ${membreteHTML()}
+    <h2>${esc(DB.config.nombreCaja)}</h2>
+    <div class="doc-sub">COMPROBANTE DE EGRESO N° ${e.numero||''}</div>
+    <table style="width:100%">
+      <tr><th style="width:40%">Fecha</th><td>${fmtDate(e.fecha)}</td></tr>
+      <tr><th>Categoría</th><td>${esc(e.categoria)}</td></tr>
+      <tr><th>Detalle del gasto</th><td>${esc(e.concepto)}</td></tr>
+      <tr><th>Pagado a</th><td>${esc(e.beneficiario||'-')}</td></tr>
+      <tr><th>N° de factura / comprobante</th><td>${esc(e.comprobante||'-')}</td></tr>
+      <tr><th>Forma de pago</th><td>${esc(e.formaPago||'-')}</td></tr>
+      <tr><th>Se cubre con</th><td>${origenEgresoTxt(e)}</td></tr>
+      <tr><th style="background:#eee"><strong>Valor pagado</strong></th><td style="background:#eee"><strong>${fmt(e.monto)}</strong></td></tr>
+      ${e.observaciones?`<tr><th>Observaciones</th><td>${esc(e.observaciones)}</td></tr>`:''}
+    </table>
+    <div class="doc-signs"><div>${esc(DB.config.nombreTesorero||'')}<br>Tesorería (paga)</div><div>${esc(DB.config.nombreGerente||'')}<br>Gerencia (autoriza)</div><div>${esc(e.beneficiario||'')}<br>Recibí conforme</div></div>
+  </div>`);
 }
 
 /* ================= ALARMA: el balance económico debe cuadrar ================= */
@@ -4235,6 +4358,7 @@ function aplicarDBRemota(nuevaDB){
   nuevaDB.fondosMovimientos = nuevaDB.fondosMovimientos||[];
   nuevaDB.waLog = Array.isArray(nuevaDB.waLog) ? nuevaDB.waLog : (DB.waLog||[]);
   nuevaDB.asambleas = Array.isArray(nuevaDB.asambleas) ? nuevaDB.asambleas : (DB.asambleas||[]);
+  nuevaDB.egresos = Array.isArray(nuevaDB.egresos) ? nuevaDB.egresos : (DB.egresos||[]);
   nuevaDB.usuarios = (Array.isArray(nuevaDB.usuarios) && nuevaDB.usuarios.length) ? nuevaDB.usuarios : (DB.usuarios||[]);
   nuevaDB.capitalizacionesMora = Array.isArray(nuevaDB.capitalizacionesMora) ? nuevaDB.capitalizacionesMora : (DB.capitalizacionesMora||[]);
   nuevaDB.capitalComunitario = Array.isArray(nuevaDB.capitalComunitario) ? normalizarCapitalComunitario(nuevaDB.capitalComunitario) : normalizarCapitalComunitario(DB.capitalComunitario);
@@ -4408,7 +4532,7 @@ function reiniciarDatosOperativos(){
   const confirmacion = prompt('Para confirmar, escriba la palabra BORRAR (en mayúsculas):');
   if(confirmacion !== 'BORRAR'){ toast('No se realizaron cambios — el texto no coincidió','err'); return; }
   DB.socios = []; DB.creditos = []; DB.ahorros = []; DB.movAhorros = []; DB.multas = [];
-  DB.fondos = { social:0, desgravamen:0, riesgos:0 }; DB.fondosMovimientos = []; DB.waLog = []; DB.asambleas = [];
+  DB.fondos = { social:0, desgravamen:0, riesgos:0 }; DB.fondosMovimientos = []; DB.waLog = []; DB.asambleas = []; DB.egresos = [];
   DB.capitalComunitario = normalizarCapitalComunitario(DB.capitalComunitario).map(t=>({id:t.id, nombre:t.nombre, aportes:[], incluirEnSaldo:t.incluirEnSaldo}));
   saveDB(); toast('Datos borrados — la app está lista para socios reales'); render();
 }
@@ -4443,6 +4567,7 @@ function restaurarRespaldo(){
       DB.capitalComunitario = normalizarCapitalComunitario(DB.capitalComunitario);
       DB.waLog = Array.isArray(DB.waLog) ? DB.waLog : [];
       DB.asambleas = Array.isArray(DB.asambleas) ? DB.asambleas : [];
+      DB.egresos = Array.isArray(DB.egresos) ? DB.egresos : [];
       DB.usuarios = (Array.isArray(DB.usuarios) && DB.usuarios.length) ? DB.usuarios : (usuariosPrevios||[]);
       DB.capitalizacionesMora = Array.isArray(DB.capitalizacionesMora) ? DB.capitalizacionesMora : [];
       saveDB(); toast('Datos restaurados correctamente'); render();
