@@ -576,6 +576,13 @@ function diasMora(fechaVencISO){
   return diff>0?diff:0;
 }
 // Mora "base" antes de condonaciones o cobros manuales — depende del modo elegido para el crédito.
+// Días de atraso de una cuota: hasta hoy si sigue impaga; hasta la fecha de pago si ya se pagó (la mora generada no desaparece).
+function diasAtrasoCuota(t){
+  if(!t.pagado) return diasMora(t.fechaVenc);
+  if(!t.fechaPago) return 0;
+  const d = Math.floor((new Date(t.fechaPago+'T00:00:00') - new Date(t.fechaVenc+'T00:00:00'))/86400000);
+  return d>0 ? d : 0;
+}
 function moraBaseCredito(cred){
   if(cred.destino==='estudiantil') return 0; // el crédito estudiantil no genera mora
   const tabla = cred.tabla||[];
@@ -583,12 +590,12 @@ function moraBaseCredito(cred){
   if(cred.modoMora === 'alFinalPlazo'){
     // Solo se calcula mora cuando ya venció la ÚLTIMA cuota del plazo, sobre el saldo pendiente total.
     const ultima = tabla[tabla.length-1];
-    const dias = diasMora(ultima.fechaVenc);
+    const dias = diasAtrasoCuota(ultima);
     if(dias<=0) return 0;
     return round2(dias * DB.config.moraDiaria);
   }
-  // Modo por cuota (por defecto): cada cuota vencida genera mora desde su propia fecha.
-  return round2(tabla.filter(c=>!c.pagado).reduce((a,c)=>a + diasMora(c.fechaVenc)*DB.config.moraDiaria, 0));
+  // Modo por cuota (por defecto): cada cuota vencida genera mora desde su propia fecha hasta que se paga.
+  return round2(tabla.reduce((a,c)=>a + diasAtrasoCuota(c)*DB.config.moraDiaria, 0));
 }
 // Mora de una cuota individual (solo aplica en modo "por cuota"; se usa para mostrar/columna en la tabla).
 function moraCuota(cuota){
@@ -755,17 +762,19 @@ function totalMoraCredito(cred){
 function registrarCobroMoraManual(credId){
   const c = DB.creditos.find(x=>x.id===credId); if(!c) return;
   const pendiente = totalMoraCredito(c);
-  const monto = prompt(`Mora pendiente actual: ${fmt(pendiente)}\n\n¿Cuánto se cobra hoy por mora?`, pendiente.toFixed(2));
+  if(pendiente<=0.004){ toast('Este crédito no tiene mora pendiente','err'); return; }
+  const monto = prompt(`Mora pendiente actual: ${fmt(pendiente)}\n\n¿Cuánto se cobra hoy por mora? (puede ser el total o una parte; el resto queda pendiente)`, pendiente.toFixed(2));
   if(monto===null) return;
   const val = Number(monto);
   if(!val || val<=0){ toast('Monto inválido','err'); return; }
+  if(val > pendiente + 0.005){ toast(`El cobro no puede superar la mora pendiente (${fmt(pendiente)})`,'err'); return; }
   c.moraPagadaManualAcum = round2((c.moraPagadaManualAcum||0) + val);
   c.historialMora = c.historialMora||[];
   c.historialMora.push({id:uid('hm'), fecha:todayISO(), tipo:'cobro', monto:val, motivo:'Cobro de mora registrado manualmente'});
   // Distribución según Art. 15: 50% fondo de crédito (no se lleva registro aparte), 25% riesgos, 25% fondo social
   registrarMovimientoFondo('social', 'ingreso', val*0.25, `Distribución de mora cobrada — crédito #${c.numero}`, c.solicitanteId);
   registrarMovimientoFondo('riesgos', 'ingreso', val*0.25, `Distribución de mora cobrada — crédito #${c.numero}`, c.solicitanteId);
-  saveDB(); toast('Cobro de mora registrado'); openCreditoDetalle(credId);
+  saveDB(); const resta = totalMoraCredito(c); toast(resta>0.004 ? `Cobro registrado. Aún queda mora pendiente: ${fmt(resta)}` : 'Mora cobrada por completo'); openCreditoDetalle(credId);
 }
 function condonarMora(credId){
   const c = DB.creditos.find(x=>x.id===credId); if(!c) return;
@@ -823,7 +832,7 @@ function carteraVencida(){
 }
 // Cartera de moras = total de intereses moratorios pendientes de cobro (no es capital, es la multa por atraso).
 function carteraMorasAcumuladas(){
-  return round2(DB.creditos.filter(c=>c.estado==='desembolsado').reduce((a,c)=>a+totalMoraCredito(c),0));
+  return round2(DB.creditos.filter(c=>c.estado==='desembolsado'||c.estado==='cancelado').reduce((a,c)=>a+totalMoraCredito(c),0));
 }
 function carteraMora(){ return carteraVencida(); } // alias retrocompatible
 // Cartera de interés = interés total programado en todos los créditos entregados (vigentes + cancelados + novados).
@@ -1086,12 +1095,12 @@ function renderListaSolicitudes(list){
   </tbody></table></div>`;
 }
 function renderListaMora(){
-  const rows = DB.creditos.filter(c=>c.estado==='desembolsado' && creditoEnMora(c));
+  const rows = DB.creditos.filter(c=>(c.estado==='desembolsado' && creditoEnMora(c)) || (c.estado==='cancelado' && totalMoraCredito(c)>0.004));
   if(!rows.length) return `<p class="empty">🌤️ No hay créditos en mora en este momento.</p>`;
   return `<div class="table-wrap"><table><thead><tr><th>Socio/Cliente</th><th>Saldo</th><th>Mora</th><th></th></tr></thead><tbody>
     ${rows.map(c=>{
       const s = socioById(c.solicitanteId);
-      return `<tr><td>${semaforoDot('rojo')}${esc(s?s.nombres:'—')}</td><td>${fmt(saldoCredito(c))}</td><td style="color:var(--rojo);font-weight:700">${fmt(totalMoraCredito(c))}</td>
+      return `<tr><td>${semaforoDot('rojo')}${esc(s?s.nombres:'—')}${c.estado==='cancelado'?' <span class="badge warn">Crédito pagado — solo falta la mora</span>':''}</td><td>${fmt(saldoCredito(c))}</td><td style="color:var(--rojo);font-weight:700">${fmt(totalMoraCredito(c))}</td>
       <td><button class="btn btn-sm btn-ghost" onclick="goTab('creditos');setTimeout(()=>openCreditoDetalle('${c.id}'),50)">Ver</button></td></tr>`;
     }).join('')}
   </tbody></table></div>`;
@@ -2202,6 +2211,19 @@ function openCreditoDetalle(id){
       </tbody></table></div>`;
     }
   }
+  else if((c.estado==='cancelado'||c.estado==='novado') && (totalMoraCredito(c)>0.004 || (c.historialMora||[]).length)){
+    const mp = totalMoraCredito(c);
+    body += `${mp>0.004?`<div class="helptext" style="background:#FBEBD9">⚠️ Este crédito ya está pagado en capital e interés, pero <strong>queda mora pendiente de cobro: ${fmt(mp)}</strong>. Puede cobrarla de una vez o por partes hasta completarla.</div>`:`<div class="helptext">✔ La mora de este crédito está completa.</div>`}
+    <div class="grid grid-2" style="margin:12px 0">
+      <button class="btn btn-danger btn-sm" onclick="registrarCobroMoraManual('${c.id}')" ${mp<=0.004?'disabled':''}>Registrar cobro de mora (total o parcial)</button>
+      <button class="btn btn-ghost btn-sm" onclick="condonarMora('${c.id}')" ${mp<=0.004?'disabled':''}>Condonar mora (total/parcial)</button>
+    </div>`;
+    if((c.historialMora||[]).length){
+      body += `<div class="table-wrap" style="margin-bottom:14px"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Monto</th><th>Motivo</th></tr></thead><tbody>
+        ${c.historialMora.slice().reverse().map(h=>`<tr><td>${fmtDate(h.fecha)}</td><td>${h.tipo==='cobro'?'Cobro de mora':'Condonacion'}</td><td>${fmt(h.monto)}</td><td>${esc(h.motivo||'-')}</td></tr>`).join('')}
+      </tbody></table></div>`;
+    }
+  }
   if(c.tabla && c.tabla.length){
     body += `<div class="leaf-divider"></div><h3 style="margin-bottom:8px">Tabla de amortizacion (sistema frances)</h3>
     <div class="table-wrap" style="max-height:260px;overflow-y:auto"><table><thead><tr><th>#</th><th>Vence</th><th>Cuota</th><th>Abonado</th><th>Pendiente</th><th>Saldo</th><th>Mora informativa</th><th></th></tr></thead><tbody>
@@ -2209,7 +2231,7 @@ function openCreditoDetalle(id){
       const abonado = t.abonado||0;
       const pendienteCuota = round2(t.cuota - abonado);
       return `<tr><td>${t.numero}</td><td>${fmtDate(t.fechaVenc)}</td><td>${fmt(t.cuota)}</td><td>${abonado>0?fmt(abonado):'-'}</td><td>${t.pagado?'-':fmt(pendienteCuota)}</td><td>${fmt(t.saldo)}</td>
-      <td>${t.pagado?'-':(c.destino!=='estudiantil' && moraCuota(t)>0?`<span style="color:var(--rojo)">${fmt(moraCuota(t))}</span>`:'-')}</td>
+      <td>${c.destino!=='estudiantil' && diasAtrasoCuota(t)>0 ? `<span style="color:var(--rojo)">${fmt(round2(diasAtrasoCuota(t)*DB.config.moraDiaria))}</span>${t.pagado?'<div style="font-size:10px;color:var(--tinta-suave)">pagada con '+diasAtrasoCuota(t)+' día(s) de atraso</div>':''}` : '-'}</td>
       <td>${t.pagado?'<span class="badge ok">Pagada</span>':`<button class="btn btn-sm btn-primary" onclick="registrarPagoCuota('${c.id}',${t.numero})">${abonado>0?'Abonar más':'Abonar / Pagar'}</button>`}</td></tr>`;
     }).join('')}
     </tbody></table></div>
@@ -4302,7 +4324,7 @@ function construirPayloadSheets(){
     ahorroVoluntario: round2(DB.ahorros.filter(a=>a.socioId===s.id && a.tipo==='voluntario' && a.estado!=='cerrado').reduce((a,x)=>a+x.saldo,0)),
     ahorroPlazo: round2(DB.ahorros.filter(a=>a.socioId===s.id && a.tipo==='plazo' && a.estado!=='cerrado').reduce((a,x)=>a+x.saldo,0)),
     saldoCreditos: round2(DB.creditos.filter(c=>c.solicitanteId===s.id && c.estado==='desembolsado').reduce((a,c)=>a+saldoCredito(c),0)),
-    moraPendiente: round2(DB.creditos.filter(c=>c.solicitanteId===s.id && c.estado==='desembolsado').reduce((a,c)=>a+totalMoraCredito(c),0)),
+    moraPendiente: round2(DB.creditos.filter(c=>c.solicitanteId===s.id && (c.estado==='desembolsado'||c.estado==='cancelado')).reduce((a,c)=>a+totalMoraCredito(c),0)),
   }));
   const resumen = {
     'Capital social total': totalCapitalSocial(),
