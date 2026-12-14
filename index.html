@@ -4815,8 +4815,36 @@ function iniciarSeguridad(){
 function mostrarPantallaSoloVer(){
   document.getElementById('authTitle').textContent = 'Caja Omaguas San Francisco';
   document.getElementById('authDesc').textContent = 'Consulta para socios: reglamento, aportes, ahorros y créditos con su número de cédula.';
-  document.getElementById('authFormWrap').innerHTML = `<button type="button" class="btn btn-gold" style="width:100%;justify-content:center;padding:14px" onclick="entrarSoloLectura()">👁️ Entrar a consultar</button>`;
+  document.getElementById('authFormWrap').innerHTML = `<button type="button" class="btn btn-gold" style="width:100%;justify-content:center;padding:14px" onclick="entrarSoloLectura()">👁️ Entrar a consultar</button>
+    <div style="margin-top:18px;border-top:1px solid var(--borde);padding-top:12px">
+      <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('accesoEditorBox').style.display=document.getElementById('accesoEditorBox').style.display==='none'?'block':'none'">🔐 Acceso de editores (gerente, tesorero, secretario)</button>
+      <div id="accesoEditorBox" style="display:none;text-align:left;margin-top:12px">
+        <p style="font-size:13px;color:var(--tinta-suave);margin:0 0 8px">Este dispositivo todavía no tiene los datos de la caja. Descárguelos una sola vez y luego ingresará con su usuario y contraseña.</p>
+        <div class="field"><label>Opción 1: enlace de Google Sheets (el que termina en /exec)</label><input id="accUrl" placeholder="https://script.google.com/macros/s/.../exec" autocapitalize="none" autocorrect="off" spellcheck="false"></div>
+        <button type="button" class="btn btn-primary btn-sm" style="width:100%;justify-content:center" onclick="descargarDatosEditor()">Descargar datos y continuar</button>
+        <div class="field" style="margin-top:12px"><label>Opción 2: archivo de respaldo (.json)</label><input type="file" id="accArchivo" accept="application/json"></div>
+        <button type="button" class="btn btn-ghost btn-sm" style="width:100%;justify-content:center" onclick="cargarRespaldoEditor()">Cargar respaldo y continuar</button>
+      </div>
+    </div>`;
   document.getElementById('authOverlay').style.display = 'flex';
+}
+async function descargarDatosEditor(){
+  const url = (document.getElementById('accUrl').value||'').trim();
+  if(!/^https:\/\/script\.google\.com\/.+\/exec/.test(url)){ toast('Pegue el enlace completo que termina en /exec','err'); return; }
+  if(!navigator.onLine){ toast('Sin conexión a internet','err'); return; }
+  try{
+    const json = await (await fetch(url, {method:'GET'})).json();
+    if(!json.ok || !json.dbCompleta){ toast('No hay datos guardados en esa conexión. Pruebe con un archivo de respaldo.','err'); return; }
+    json.dbCompleta.config = Object.assign({}, json.dbCompleta.config||{}, {googleSheetsUrl:url});
+    aplicarDBRemota(json.dbCompleta); location.hash=''; location.reload();
+  }catch(e){ toast('No se pudo descargar: revise el enlace y su conexión','err'); }
+}
+function cargarRespaldoEditor(){
+  const inp = document.getElementById('accArchivo');
+  if(!inp.files.length){ toast('Seleccione el archivo de respaldo','err'); return; }
+  const rd = new FileReader();
+  rd.onload = e=>{ try{ const d = JSON.parse(e.target.result); if(!Array.isArray(d.socios)) throw new Error('x'); aplicarDBRemota(d); location.hash=''; location.reload(); }catch(err){ toast('Archivo inválido','err'); } };
+  rd.readAsText(inp.files[0]);
 }
 function mostrarPantallaConfigurarAcceso(){
   document.getElementById('authTitle').textContent = 'Configure el acceso a la app';
