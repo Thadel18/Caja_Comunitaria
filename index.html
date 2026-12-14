@@ -1394,14 +1394,14 @@ function capitalizacionesMoraVigentes(){
   });
 }
 function moraCapitalizada(){ return round2(capitalizacionesMoraVigentes().reduce((a,r)=>a+(Number(r.monto)||0),0)); }
-// 50% de la mora cobrada que todavía NO se ha capitalizado (sigue disponible para créditos hasta que se autorice).
+// 50% de la mora cobrada que todavía NO se ha capitalizado (no cuenta en el saldo para créditos hasta que se autorice).
 function moraCobradaParaFondoCredito(){
   return round2(Math.max(0, round2(moraCobradaTotal()*0.5) - moraCapitalizada())); // Art. 15: 50% de la mora
 }
 function openCapitalizarMora(){
   const pend = moraCobradaParaFondoCredito();
   if(pend < 0.01){ toast('No hay mora pendiente de capitalizar','err'); return; }
-  showModal('Autorizar capitalización de mora', `Pasa el 50% de la mora cobrada al capital social comunitario. Disponible para capitalizar: ${fmt(pend)}. Se hace solo con la autorización de la Asamblea, normalmente al cierre del año.`, `
+  showModal('Autorizar capitalización de mora', `Pasa el 50% de la mora cobrada al capital social comunitario (y desde ese momento cuenta en el saldo para créditos). Disponible para capitalizar: ${fmt(pend)}. Se hace solo con autorización, normalmente al cierre del año. Al guardar se genera el documento de respaldo para la firma del Gerente y del Tesorero.`, `
     <form id="capMoraForm">
       <div class="grid grid-2">
         <div class="field"><label>Fecha *</label><input type="date" name="fecha" required value="${todayISO()}"></div>
@@ -1423,9 +1423,43 @@ function openCapitalizarMora(){
     const apId = uid('apc');
     t.aportes.push({id:apId, fecha:d.fecha, monto, concepto:`Capitalización de mora ${anio} — autorizado por ${d.autoriza.trim()}${(d.ref||'').trim()?' ('+d.ref.trim()+')':''}`});
     DB.capitalizacionesMora = DB.capitalizacionesMora||[];
-    DB.capitalizacionesMora.push({id:uid('cm'), fecha:d.fecha, anio, monto, autorizadoPor:d.autoriza.trim(), ref:(d.ref||'').trim(), aporteId:apId, tipoId:t.id});
-    saveDB(); toast('Capitalización registrada: pasó al capital comunitario'); render(); return true;
+    const numero = Math.max(DB.capitalizacionesMora.length, ...DB.capitalizacionesMora.map(x=>x.numero||0)) + 1;
+    const cmId = uid('cm');
+    DB.capitalizacionesMora.push({id:cmId, numero, fecha:d.fecha, anio, monto, autorizadoPor:d.autoriza.trim(), ref:(d.ref||'').trim(), aporteId:apId, tipoId:t.id});
+    saveDB(); toast('Capitalización registrada: pasó al capital comunitario'); render(); setTimeout(()=>genActaCapitalizacionMora(cmId),50); return true;
   });
+}
+function genActaCapitalizacionMora(id){
+  const lista = DB.capitalizacionesMora||[];
+  const r = lista.find(x=>x.id===id); if(!r) return;
+  const idx = lista.indexOf(r); const num = r.numero || (idx+1);
+  const cobros = moraCobrosLista().filter(x=>String(x.fecha).slice(0,4)===String(r.anio)).sort((a,b)=>String(a.fecha).localeCompare(String(b.fecha)));
+  const totAnio = sumar(cobros.map(x=>x.monto));
+  const acum50 = round2(moraCobradaTotal()*0.5);
+  const antes = round2(lista.slice(0,idx).reduce((a,x)=>a+(Number(x.monto)||0),0));
+  const pendDespues = round2(Math.max(0, acum50 - antes - Number(r.monto)));
+  printDoc(`<div class="doc-page">
+    ${membreteHTML()}
+    <h2>${esc(DB.config.nombreCaja)}</h2>
+    <div class="doc-sub">AUTORIZACIÓN DE CAPITALIZACIÓN DE MORA N° ${num}/${esc(r.anio)}</div>
+    <p style="text-align:justify">En La Joya de los Sachas, a ${fmtDate(r.fecha)}, la Gerencia y la Tesorería de la ${esc(DB.config.nombreCaja)}, en cumplimiento del Art. 15 del Reglamento de Créditos (el 50% de la mora cobrada se destina al fondo de capitalización), <strong>AUTORIZAN</strong> pasar al capital social comunitario la suma de <strong>${fmt(r.monto)}</strong>, correspondiente al 50% de la mora cobrada a los socios, con corte al cierre del año ${esc(r.anio)}.</p>
+    <table style="width:100%">
+      <tr><th style="width:55%">Mora cobrada en el año ${esc(r.anio)}</th><td>${fmt(totAnio)}</td></tr>
+      <tr><th>50% de la mora cobrada acumulada (todos los años)</th><td>${fmt(acum50)}</td></tr>
+      <tr><th>Capitalizado en autorizaciones anteriores</th><td>${fmt(antes)}</td></tr>
+      <tr><th style="background:#eee"><strong>Valor que se capitaliza con este documento</strong></th><td style="background:#eee"><strong>${fmt(r.monto)}</strong></td></tr>
+      <tr><th>Queda pendiente de capitalizar</th><td>${fmt(pendDespues)}</td></tr>
+      <tr><th>Destino</th><td>Capital social comunitario — rubro "CAPITALIZACIÓN DE MORAS" (desde esta fecha cuenta para el saldo disponible para créditos)</td></tr>
+      <tr><th>Autorizado por</th><td>${esc(r.autorizadoPor||'-')}</td></tr>
+      <tr><th>N° de acta o resolución</th><td>${esc(r.ref||'-')}</td></tr>
+    </table>
+    ${cobros.length?`<p style="margin:12px 0 4px"><strong>Detalle de la mora cobrada en ${esc(r.anio)}</strong></p>
+    <table style="width:100%;font-size:11.5px"><thead><tr><th>Fecha</th><th>Socio</th><th>Crédito</th><th>Mora cobrada</th><th>50% capitalizable</th></tr></thead><tbody>
+      ${cobros.map(x=>`<tr><td>${fmtDate(x.fecha)}</td><td>${esc(x.socio?x.socio.nombres:'-')}</td><td>#${x.credito.numero}</td><td>${fmt(x.monto)}</td><td>${fmt(round2(x.monto*0.5))}</td></tr>`).join('')}
+      <tr><td colspan="3"><strong>Total</strong></td><td><strong>${fmt(totAnio)}</strong></td><td><strong>${fmt(round2(totAnio*0.5))}</strong></td></tr>
+    </tbody></table>`:''}
+    <div class="doc-signs"><div>${esc(DB.config.nombreGerente||'')}<br>Gerente</div><div>${esc(DB.config.nombreTesorero||'')}<br>Tesorero/a</div></div>
+  </div>`);
 }
 function anularCapitalizacionMora(id){
   const r = (DB.capitalizacionesMora||[]).find(x=>x.id===id); if(!r) return;
@@ -1516,7 +1550,6 @@ function calcularSaldoDisponible(){
   ];
   if(incluirPlazo) items.push({label:'Ahorro a plazo fijo (sin los intereses acreditados)', valor: ahorroPlazoParaCreditos(), signo:1});
   items.push({label:'Interés cobrado en créditos', valor: interesCobradoCreditos(), signo:1});
-  items.push({label:'Mora cobrada destinada al fondo de crédito (50%)', valor: moraCobradaParaFondoCredito(), signo:1});
   if(ajuste) items.push({label:'Ajuste manual (saldo inicial / otros)', valor: Math.abs(ajuste), signo: ajuste>=0?1:-1});
   items.push({label:'Capital prestado que aún no se ha cobrado', valor: capitalPrestadoPendiente(), signo:-1});
   if(totalEgresosGenerales()>0) items.push({label:'Egresos pagados del saldo general (gastos de la caja)', valor: totalEgresosGenerales(), signo:-1});
@@ -1530,13 +1563,14 @@ function cuadreCapitalTotal(){
   const saldo = calcularSaldoDisponible().total;
   const plazo = DB.config.saldoIncluyePlazoFijo!=='no' ? ahorroPlazoParaCreditos() : 0;
   const interesCob = interesCobradoCreditos();
-  const mora50 = moraCobradaParaFondoCredito();
+  const mora50 = 0; // el 50% de mora pendiente de capitalizar NO está en el saldo disponible
+  const moraPend = moraCobradaParaFondoCredito();
   const ajuste = Number(DB.config.saldoAjusteManual)||0;
   const comExcluido = round2(capCom - capitalComunitarioParaSaldo());
   const colocadoDisponible = round2(cartera + saldo);
   const egrGen = totalEgresosGenerales();
   const calculado = round2(colocadoDisponible - plazo - interesCob - mora50 - ajuste + comExcluido + egrGen);
-  return { egrGen, capSoc, capCom, capTotal, cartera, saldo, plazo, interesCob, mora50, ajuste, comExcluido, colocadoDisponible, calculado, diferencia: round2(capTotal - calculado) };
+  return { moraPend, egrGen, capSoc, capCom, capTotal, cartera, saldo, plazo, interesCob, mora50, ajuste, comExcluido, colocadoDisponible, calculado, diferencia: round2(capTotal - calculado) };
 }
 function openCapitalTotalDetalle(){
   const q = cuadreCapitalTotal();
@@ -1556,7 +1590,6 @@ function openCapitalTotalDetalle(){
       ${fila('Total colocado + disponible', q.colocadoDisponible, '＝', true)}
       ${fila('Ahorro a plazo fijo que ayuda a financiar créditos', q.plazo, '－')}
       ${fila('Interés cobrado: cartera de interés, se acumula para capitalizar después del año calendario', q.interesCob, '－')}
-      ${fila('Mora cobrada destinada al fondo de crédito (50%)', q.mora50, '－')}
       ${q.ajuste ? fila('Ajuste manual del saldo', Math.abs(q.ajuste), q.ajuste>0?'－':'＋') : ''}
       ${q.comExcluido ? fila('Capital comunitario que no cuenta para créditos (ej.: bienes)', q.comExcluido, '＋') : ''}
       ${q.egrGen ? fila('Gastos de la caja pagados del saldo general (ya restados del saldo)', q.egrGen, '＋') : ''}
@@ -1575,6 +1608,7 @@ function openSaldoDetalle(){
     ${r.items.map(i=>`<tr><td>${i.signo>0?'＋':'－'} ${esc(i.label)}</td><td style="text-align:right;${i.signo<0?'color:var(--rojo)':''}">${i.signo<0?'-':''}${fmt(i.valor)}</td></tr>`).join('')}
     <tr><td><strong>= Saldo disponible para créditos</strong></td><td style="text-align:right"><strong>${fmt(r.total)}</strong></td></tr>
     </tbody></table></div>
+    ${moraCobradaParaFondoCredito()>0.004?`<div class="helptext" style="margin-top:12px">🌱 El 50% de la mora cobrada pendiente de capitalizar (<strong>${fmt(moraCobradaParaFondoCredito())}</strong>) <strong>no cuenta</strong> en este saldo: pasa al capital solo cuando se autoriza la capitalización al cierre del año.</div>`:''}
     <div class="helptext" style="margin-top:12px">🔒 El <strong>ahorro voluntario (${fmt(vol)})</strong> no se cuenta: está reservado para devolverlo a sus dueños cuando lo pidan.</div>
     <div class="modal-actions" style="justify-content:flex-start"><button class="btn btn-ghost btn-sm" onclick="closeModal();goTab('config')">⚙️ Ajustar el criterio en Configuración</button></div>
   `, null, true);
@@ -1918,6 +1952,18 @@ function creditoFechaFin(c){
   return (c.tabla||[]).reduce((m,t)=>(t.fechaPago && t.fechaPago>m)?t.fechaPago:m,'');
 }
 function moraPagadaCredito(c){ return round2((c.historialMora||[]).filter(h=>h.tipo==='cobro').reduce((a,h)=>a+Number(h.monto),0)); }
+// Puntualidad de pago: cuántas cuotas se pagaron (o siguen) con atraso y cuántos días en total.
+function puntualidadCredito(c){
+  const tabla = c.tabla||[];
+  if(c.destino==='estudiantil') return {k:'na', txt:'Crédito estudiantil (sin mora)', cls:'neutral', det:''};
+  const lista = tabla.map(t=>({n:t.numero, d:diasAtrasoCuota(t), pagado:!!t.pagado})).filter(x=>x.d>0);
+  const actual = lista.filter(x=>!x.pagado);
+  const dMax = lista.reduce((m,x)=>Math.max(m,x.d),0), dTot = lista.reduce((a,x)=>a+x.d,0);
+  const det = lista.slice(0,6).map(x=>`cuota ${x.n}: ${x.d} día${x.d===1?'':'s'}${x.pagado?'':' (sigue)'}`).join(' · ') + (lista.length>6?' …':'');
+  if(!lista.length) return c.estado==='cancelado' ? {k:'puntual', txt:'✔ Pagado puntual', cls:'ok', det:'', n:0, dMax:0, dTot:0} : {k:'aldia', txt:'Al día', cls:'ok', det:'', n:0, dMax:0, dTot:0};
+  if(actual.length) return {k:'atraso', txt:`En atraso: ${actual.length} cuota(s), ${actual.reduce((a,x)=>a+x.d,0)} días`, cls:'bad', det, n:lista.length, dMax, dTot};
+  return {k:'retraso', txt:`${c.estado==='cancelado'?'Pagado':'Pagos'} con retraso: ${lista.length} cuota(s), máx ${dMax} día(s), ${dTot} en total`, cls:'warn', det, n:lista.length, dMax, dTot};
+}
 function estadoHistorialCredito(c){
   if(c.estado==='cancelado'){ const m = totalMoraCredito(c); return m>0.005 ? {k:'terminado', txt:`Pagado — queda mora ${fmt(m)}`, cls:'warn'} : {k:'terminado', txt:'✔ Pagado completo', cls:'ok'}; }
   if(c.estado==='novado') return {k:'novado', txt:'Novado (renovado)', cls:'info'};
@@ -1956,11 +2002,13 @@ function renderHistorialLista(){
   wrap.innerHTML = grupos.map(g=>{
     const lista = g.lista.slice().sort((a,b)=>String(b.c.fechaDesembolso||'').localeCompare(String(a.c.fechaDesembolso||'')));
     const ntermin = lista.filter(x=>x.c.estado==='cancelado').length;
+    const pus = lista.map(x=>puntualidadCredito(x.c)); const nPun = pus.filter(x=>x.k==='puntual').length, nRet = pus.filter(x=>x.k==='retraso'||x.k==='atraso').length;
+    const evalTxt = (nPun||nRet) ? (nRet===0 ? `<span class="badge ok">Cumplido: ${nPun} crédito(s) puntual(es)</span>` : `<span class="badge ${nPun>0&&nRet===1?'warn':'bad'}">${nPun} puntual(es) · ${nRet} con retraso (${pus.reduce((a,x)=>a+(x.dTot||0),0)} días en total)</span>`) : '';
     return `<details class="card" style="margin-bottom:10px;padding:10px 14px" ${abrir?'open':''}>
-      <summary style="cursor:pointer;font-size:14px"><strong>${esc(g.so.nombres)}</strong> — ${lista.length} crédito${lista.length===1?'':'s'}${ntermin?` · <span class="badge ok">${ntermin} terminado${ntermin===1?'':'s'} de pagar</span>`:''}</summary>
-      <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>N°</th><th>Desembolso</th><th>Monto</th><th>Plazo</th><th>Capital pagado</th><th>Interés pagado</th><th>Mora pagada</th><th>Terminó de pagar</th><th>Estado</th><th></th></tr></thead><tbody>
+      <summary style="cursor:pointer;font-size:14px"><strong>${esc(g.so.nombres)}</strong> — ${lista.length} crédito${lista.length===1?'':'s'}${ntermin?` · <span class="badge ok">${ntermin} terminado${ntermin===1?'':'s'} de pagar</span>`:''} ${evalTxt}</summary>
+      <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>N°</th><th>Desembolso</th><th>Monto</th><th>Plazo</th><th>Capital pagado</th><th>Interés pagado</th><th>Mora pagada</th><th>Terminó de pagar</th><th>Estado</th><th>Puntualidad de pago</th><th></th></tr></thead><tbody>
         ${lista.map(({c,est})=>{ const cap = capitalPagadoCredito(c); const inte = round2(totalPagadoCredito(c)-cap);
-          return `<tr><td>#${c.numero}</td><td>${fmtDate(c.fechaDesembolso)}</td><td>${fmt(c.monto)}</td><td>${c.plazoMeses} m</td><td>${fmt(cap)}</td><td>${fmt(inte)}</td><td>${fmt(moraPagadaCredito(c))}</td><td>${c.estado==='cancelado'||c.estado==='novado'?fmtDate(creditoFechaFin(c)):'—'}</td><td><span class="badge ${est.cls}">${est.txt}</span></td><td><button class="btn btn-sm btn-ghost" onclick="openCreditoDetalle('${c.id}')">Ver</button></td></tr>`; }).join('')}
+          return `<tr><td>#${c.numero}</td><td>${fmtDate(c.fechaDesembolso)}</td><td>${fmt(c.monto)}</td><td>${c.plazoMeses} m</td><td>${fmt(cap)}</td><td>${fmt(inte)}</td><td>${fmt(moraPagadaCredito(c))}</td><td>${c.estado==='cancelado'||c.estado==='novado'?fmtDate(creditoFechaFin(c)):'—'}</td><td><span class="badge ${est.cls}">${est.txt}</span></td><td>${(()=>{ const pu = puntualidadCredito(c); return `<span class="badge ${pu.cls}">${pu.txt}</span>${pu.det?`<div style="font-size:11px;color:var(--tinta-suave);margin-top:3px">${esc(pu.det)}</div>`:''}`; })()}</td><td><button class="btn btn-sm btn-ghost" onclick="openCreditoDetalle('${c.id}')">Ver</button></td></tr>`; }).join('')}
       </tbody></table></div>
     </details>`;
   }).join('');
@@ -3638,7 +3686,7 @@ function renderMoraCobrada(main){
   const cuadra = (v,esp)=> Math.abs(v-esp) <= 0.011 + 0.006*lista.length;
   main.innerHTML = `
     <div class="topbar">
-      <div><h2>Mora cobrada</h2><p class="desc">Total de mora cobrada y cómo se reparte según el reglamento (Art. 15 de Créditos): 50% queda disponible como fondo de capitalización (se capitaliza solo con autorización manual al cierre del año), 25% al Fondo Social y 25% al Fondo de Gestión de Riesgos.</p></div>
+      <div><h2>Mora cobrada</h2><p class="desc">Total de mora cobrada y cómo se reparte según el reglamento (Art. 15 de Créditos): 50% queda visible aquí como fondo de capitalización, sin contar en el saldo para créditos (pasa al capital solo con la autorización manual al cierre del año, con documento firmado por Gerente y Tesorero), 25% al Fondo Social y 25% al Fondo de Gestión de Riesgos.</p></div>
       <label style="font-size:12.5px;font-weight:600">Año
         <select style="width:auto;display:inline-block;margin-left:6px" onchange="window._moraAnio=this.value;renderMoraCobrada(document.getElementById('mainContent'))">
           <option value="todos" ${sel==='todos'?'selected':''}>Todos los años</option>${anios.map(a=>`<option value="${a}" ${a===sel?'selected':''}>${a}</option>`).join('')}
@@ -3656,13 +3704,13 @@ function renderMoraCobrada(main){
       <div class="grid grid-3" style="margin-bottom:10px">
         <div class="stat-card"><div class="lbl">50% acumulado (todos los años)</div><div class="val" style="font-size:20px">${fmt(round2(moraCobradaTotal()*0.5))}</div></div>
         <div class="stat-card"><div class="lbl">Ya capitalizado</div><div class="val" style="font-size:20px">${fmt(moraCapitalizada())}</div></div>
-        <div class="stat-card ${moraCobradaParaFondoCredito()>0?'warn':''}"><div class="lbl">Pendiente de autorizar</div><div class="val" style="font-size:20px">${fmt(moraCobradaParaFondoCredito())}</div><div class="sub">Sigue disponible para créditos</div></div>
+        <div class="stat-card ${moraCobradaParaFondoCredito()>0?'warn':''}"><div class="lbl">Pendiente de autorizar</div><div class="val" style="font-size:20px">${fmt(moraCobradaParaFondoCredito())}</div><div class="sub">No cuenta en el saldo para créditos hasta autorizar</div></div>
       </div>
       <button class="btn btn-gold btn-sm solo-editor" onclick="openCapitalizarMora()" ${moraCobradaParaFondoCredito()<0.01?'disabled':''}>✅ Autorizar capitalización</button>
       ${capitalizacionesMoraVigentes().length?`<div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Fecha</th><th>Monto</th><th>Autorizado por</th><th>Acta</th><th></th></tr></thead><tbody>
-        ${capitalizacionesMoraVigentes().map(x=>`<tr><td>${fmtDate(x.fecha)}</td><td>${fmt(x.monto)}</td><td>${esc(x.autorizadoPor||'—')}</td><td>${esc(x.ref||'—')}</td><td class="solo-editor"><button class="btn btn-sm btn-danger" onclick="anularCapitalizacionMora('${x.id}')">Anular</button></td></tr>`).join('')}
+        ${capitalizacionesMoraVigentes().map(x=>`<tr><td>${fmtDate(x.fecha)}</td><td>${fmt(x.monto)}</td><td>${esc(x.autorizadoPor||'—')}</td><td>${esc(x.ref||'—')}</td><td style="white-space:nowrap"><button class="btn btn-sm btn-ghost" onclick="genActaCapitalizacionMora('${x.id}')">📄 Documento</button> <button class="btn btn-sm btn-danger solo-editor" onclick="anularCapitalizacionMora('${x.id}')">Anular</button></td></tr>`).join('')}
       </tbody></table></div>`:''}
-      <p class="hint" style="margin-top:8px">El 50% se mantiene visible aquí y cuenta en el saldo disponible para créditos. Solo pasa al capital cuando usted autoriza la capitalización (al cierre del año).</p>
+      <p class="hint" style="margin-top:8px">El 50% se mantiene visible aquí y <strong>no cuenta en el saldo disponible para créditos</strong>. Solo pasa al capital cuando se autoriza la capitalización (al cierre del año); al autorizar se genera un documento de respaldo para firma del Gerente y del Tesorero.</p>
     </div>
     <div class="grid grid-2" style="align-items:start;margin-top:14px">
       <div class="card"><h4 style="margin:0 0 8px">Cobros de mora (socio que pagó)</h4>
