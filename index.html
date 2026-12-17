@@ -133,6 +133,7 @@ input,select,textarea{
 input:focus,select:focus,textarea:focus{outline:2px solid var(--verde-500);outline-offset:1px;border-color:var(--verde-500)}
 textarea{resize:vertical;min-height:70px}
 
+#docModalBg{z-index:500 !important}
 .modal-bg{position:fixed;inset:0;background:rgba(18,43,29,.55);display:none;align-items:flex-start;justify-content:center;padding:26px 16px;overflow-y:auto;z-index:100}
 .modal-bg.show{display:flex}
 .modal{background:#fff;border-radius:16px;max-width:640px;width:100%;padding:24px 26px 26px;box-shadow:0 12px 40px rgba(0,0,0,.25)}
@@ -347,6 +348,7 @@ const CFG_DEFAULT = {
   nombreTesorero: 'Carlos Alvarado',
   nombreSecretario: 'Geovany Calapucha',
   nombreProtesorera: '',
+  nombreVigilancia: 'Olmedo Grefa',
   contFiniquito: 0,
   googleSheetsUrl: '',
   googleSheetsAutoSync: false,
@@ -415,8 +417,9 @@ function fmtDate(d){ if(!d) return '—'; const dt=new Date(d+'T00:00:00'); retu
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
 /* ---------- Sesión y permisos (editor / solo lectura) ---------- */
-let SESION = { usuario:null, rol:'editor', verTodo:false };
-function puedeEditar(){ return SESION.rol!=='lector'; }
+let SESION = { usuario:null, rol:'editor', verTodo:false, soloMultas:false };
+function esCargoSecretario(rec){ return !!rec && rec.rol!=='lector' && (rec.cargo==='Secretario/a' || /^secretari/i.test(rec.usuario||'')); }
+function puedeEditar(){ if(SESION.rol==='lector') return false; if(SESION.soloMultas) return currentTab==='multas'; return true; }
 const MAX_EDITORES = 3;
 
 /* ---------- Estado global ---------- */
@@ -509,7 +512,7 @@ function renderNav(){
   const nav = document.getElementById('navTabs');
   nav.innerHTML = `<button onclick="mostrarInicioEditor()"><span class="icon">🧭</span> Menú principal</button>` + TABS.map(t=>`<button class="${t.id===currentTab?'active':''}" onclick="goTab('${t.id}')"><span class="icon">${t.icon}</span> ${t.label}</button>`).join('');
 }
-function goTab(id){ currentTab = id; ocultarInicioEditor(); closeSidebar(); render(); window.scrollTo(0,0); }
+function goTab(id){ currentTab = id; try{ aplicarModoSesion(); }catch(e){} ocultarInicioEditor(); closeSidebar(); render(); window.scrollTo(0,0); }
 function openSidebar(){ document.getElementById('sidebar').classList.add('open'); document.getElementById('overlay').classList.add('show'); }
 function closeSidebar(){ document.getElementById('sidebar').classList.remove('open'); document.getElementById('overlay').classList.remove('show'); }
 
@@ -2625,7 +2628,8 @@ function genNotificacion(id,n){
     <li>Se le concede un plazo único, improrrogable y definitivo de <strong>${pz}</strong> contados a partir de la entrega de esta notificación para cancelar la totalidad de la deuda en nuestras oficinas.</li>
     <li>Vencido este plazo sin que se haya verificado el pago total, el expediente será remitido de forma inmediata a asesoría jurídica / cobro judicial, iniciando las acciones legales pertinentes en contra del deudor principal y sus garantes solidarios, incluyendo el embargo de bienes, retención de aportes/ahorros según reglamento y el cobro de costas judiciales y honorarios profesionales, los cuales correrán íntegramente por cuenta del deudor.</li></ol>
     <p><strong>Evite acciones legales que perjudiquen su patrimonio y reputación dentro de la comunidad.</strong></p>`;
-  const firmas = `<div class="doc-signs"><div>${esc(DB.config.nombreGerente||'')}<br>Gerente<br><span style="font-size:10.5px">${nomCaja}</span></div>${n===3?'<div><br>Consejo de Vigilancia</div>':''}</div>`;
+  const vig = (DB.config.nombreVigilancia!==undefined ? DB.config.nombreVigilancia : 'Olmedo Grefa');
+  const firmas = `<div class="doc-signs"><div>${esc(DB.config.nombreGerente||'')}<br>Gerente</div><div>${esc(DB.config.nombreTesorero||'')}<br>Tesorero/a</div><div>Sr. ${esc(vig)}<br>Comité de Vigilancia</div></div>`;
   printDoc(`<div class="doc-page">
     ${membreteHTML()}
     <div class="doc-sub" style="font-family:Arial,sans-serif">${titulo}<br><span style="font-size:11px;font-weight:400">N° ${num}</span></div>
@@ -2671,7 +2675,7 @@ function openConvocatoriaForm(id){
         <div class="field"><label>Hora</label><input type="time" name="hora" value="${cv?esc(cv.hora||''):'09:00'}"></div>
       </div>
       <div class="field"><label>Lugar *</label><input name="lugar" required value="${cv?esc(cv.lugar||''):'Casa auditorio/Comunidad '+esc(DB.config.comunidad)}"></div>
-      <div class="field"><label>Orden del día (un punto por línea)</label><textarea name="orden" rows="6">${cv?esc(cv.orden||''):'Registro de asistencia, verificación del quórum e instalación (Art. 12).\nLectura y aprobación del orden del día y del acta anterior.\nInformes de Gerencia, Tesorería, Comité de Vigilancia y Comité de Crédito (Arts. 15 c, 16 d, 20 g y 22 c).\nIngreso o separación de socios (Art. 13 c).\nAprobación de informes y del plan de trabajo (Art. 13 d).\nJustificación de faltas (Art. 8 c).\nVarios (Art. 13 e).\nClausura.'}</textarea></div>
+      <div class="field"><label>Orden del día (un punto por línea)</label><textarea name="orden" rows="6">${cv?esc(cv.orden||''):'Registro de asistencia, verificación del quórum e instalación.\nLectura y aprobación del orden del día y del acta anterior.\nInformes de Gerencia, Tesorería, Comité de Vigilancia y Comité de Crédito.\nIngreso o separación de socios.\nAprobación de informes y del plan de trabajo.\nJustificación de faltas.\nVarios.\nClausura.'}</textarea></div>
       <div class="field"><label>Observaciones (opcional)</label><textarea name="nota" rows="2">${cv?esc(cv.nota||''):''}</textarea></div>
     </form>`, ()=>{
     const d = Object.fromEntries(new FormData(document.getElementById('convForm')).entries());
@@ -2690,25 +2694,29 @@ function eliminarConvocatoria(id){
   if(!confirm(`¿Eliminar la ${convCodigo(cv)}?`)) return;
   DB.convocatorias = DB.convocatorias.filter(x=>x.id!==id); saveDB(); render();
 }
-function convListaPuntos(cv){ return String(cv.orden||'').split('\n').map(x=>x.trim()).filter(Boolean); }
+function sinArticulos(t){ return String(t||'').replace(/\s*\((?:de conformidad con )?(?:los )?Arts?\.[^)]*\)/gi,'').replace(/\s*,?\s*(?:conforme|según|de conformidad|de acuerdo)(?: con| a| al)?(?: lo dispuesto en)?(?: los| el| lo)? *Arts?\.\s*[\dA-Za-z ,y()]*?(?:del Reglamento|del Estatuto)?(?=[.;,]|$)/gi,'').replace(/\s*Arts?\.\s*[\d]+[\dA-Za-z ,y]*(?:del Reglamento)?/gi,'').replace(/\s+([.,;])/g,'$1').trim(); }
+function convListaPuntos(cv){ return String(cv.orden||'').split('\n').map(x=>sinArticulos(x)).filter(Boolean); }
 function convTextoCuerpo(cv){
   const dir = cv.tipo==='directiva';
   return `La Junta Directiva convoca obligatoriamente a ${dir?'los miembros de la directiva':'todas las personas socias'} de la <strong>Caja de Ahorro y Crédito Omaguas San Francisco</strong>, a la <strong>${esc(CONV_TIPOS[cv.tipo]||'reunión')}</strong>, que se realizará:`;
 }
 function genConvocatoria(id){
   const cv = (DB.convocatorias||[]).find(x=>x.id===id); if(!cv) return;
+  printDoc(convDocHTML(cv));
+}
+function convDocHTML(cv){
   const pts = convListaPuntos(cv);
-  printDoc(`<div class="doc-page">
+  return (`<div class="doc-page">
     ${membreteHTML()}
     <div class="doc-sub" style="font-family:Arial,sans-serif">${esc(convCodigo(cv).replace('Convocatoria N°','CONVOCATORIA No.'))}<br>${esc((CONV_TIPOS[cv.tipo]||'').toUpperCase())}</div>
     <p style="text-align:justify">${convTextoCuerpo(cv)}</p>
     <p><strong>Fecha:</strong> ${fechaLarga(cv.fecha).replace(/^(\d+) de/,'$1 de')}<br><strong>Hora:</strong> ${esc(cv.hora?cv.hora.replace(':','h'):'—')}<br><strong>Lugar:</strong> ${esc(cv.lugar||'—')}</p>
-    ${cv.tipo==='directiva'?'':'<p>El registro de asistencia estará disponible en el ingreso media hora antes del inicio (Art. 11).</p>'}
+    ${cv.tipo==='directiva'?'':'<p>El registro de asistencia estará disponible en el ingreso media hora antes del inicio.</p>'}
     <p>Orden del día:</p>
     <ol>${pts.map(x=>`<li>${esc(x)}</li>`).join('')}</ol>
-    ${cv.nota?`<p>${esc(cv.nota)}</p>`:''}
+    ${sinArticulos(cv.nota)?`<p>${esc(sinArticulos(cv.nota))}</p>`:''}
     <p style="font-size:12px">Fecha de emisión: ${fechaLarga(cv.creada||todayISO())}</p>
-    <div class="doc-signs"><div>${esc(DB.config.nombreGerente||'')} — Gerente</div><div>${esc(DB.config.nombreSecretario||'')} — Secretario/a<br><span style="font-size:10.5px">(entrega la convocatoria física y por medios digitales, Art. 18 d)</span></div></div>
+    <div class="doc-signs"><div>${esc(DB.config.nombreGerente||'')} — Gerente</div><div>${esc(DB.config.nombreSecretario||'')} — Secretario/a<br><span style="font-size:10.5px">(entrega la convocatoria física y por medios digitales)</span></div></div>
   </div>`);
 }
 
@@ -4467,6 +4475,7 @@ function renderConfig(main){
         <div class="field"><label>Tesorero/a</label><input name="nombreTesorero" value="${esc(c.nombreTesorero||'')}"></div>
         <div class="field"><label>Secretario/a</label><input name="nombreSecretario" value="${esc(c.nombreSecretario||'')}"></div>
         <div class="field"><label>Protesorera</label><input name="nombreProtesorera" value="${esc(c.nombreProtesorera||'')}"></div>
+        <div class="field"><label>Comité de Vigilancia</label><input name="nombreVigilancia" value="${esc(c.nombreVigilancia!==undefined?c.nombreVigilancia:'Olmedo Grefa')}"></div>
       </div>
       <div class="leaf-divider"></div>
       <h3>Aportes de capital</h3>
@@ -4516,7 +4525,7 @@ function renderConfig(main){
     const d = Object.fromEntries(new FormData(e.target).entries());
     Object.keys(d).forEach(k=>{
       const num = Number(d[k]);
-      DB.config[k] = isNaN(num) || d[k]==='' ? d[k] : (['nombreCaja','comunidad','parroquia','canton','provincia','nombreGerente','nombreTesorero','nombreSecretario','nombreProtesorera'].includes(k) ? d[k] : num);
+      DB.config[k] = isNaN(num) || d[k]==='' ? d[k] : (['nombreCaja','comunidad','parroquia','canton','provincia','nombreGerente','nombreTesorero','nombreSecretario','nombreProtesorera','nombreVigilancia'].includes(k) ? d[k] : num);
     });
     saveDB(); toast('Configuración actualizada');
   });
@@ -5013,7 +5022,8 @@ async function claveCoincide(u, clave){
 }
 function contarEditores(excluirId){ return (DB.usuarios||[]).filter(u=>u.rol!=='lector' && u.id!==excluirId).length; }
 function iniciarSesion(rec){
-  SESION = { usuario: rec.usuario, rol: rec.rol==='lector' ? 'lector' : 'editor', verTodo: !!rec.verTodo && rec.rol==='lector' };
+  SESION = { usuario: rec.usuario, rol: rec.rol==='lector' ? 'lector' : 'editor', verTodo: !!rec.verTodo && rec.rol==='lector', soloMultas: esCargoSecretario(rec) };
+  sessionStorage.setItem('cajaOSF_solomultas', SESION.soloMultas?'1':'');
   sessionStorage.setItem('cajaOSF_vertodo', SESION.verTodo?'1':'');
   sessionStorage.setItem('cajaOSF_unlocked','1');
   sessionStorage.setItem('cajaOSF_rol', SESION.rol);
@@ -5030,7 +5040,7 @@ function aplicarModoSesion(){
   let ban = document.getElementById('lecturaBanner');
   if(!puedeEditar()){
     if(!ban){ ban = document.createElement('div'); ban.id='lecturaBanner'; ban.className='no-print'; document.body.insertBefore(ban, document.body.firstChild); }
-    ban.textContent = `👁️ Modo solo lectura — usuario ${SESION.usuario||''}: puede consultar toda la información, pero no modificarla.${SESION.verTodo?' (acceso completo solo para ver)':''}`;
+    ban.textContent = SESION.soloMultas ? `👁️ ${SESION.usuario||'Secretario'}: aquí solo puede ver. Solo puede editar en "Multas y Asambleas".` : `👁️ Modo solo lectura — usuario ${SESION.usuario||''}: puede consultar toda la información, pero no modificarla.${SESION.verTodo?' (acceso completo solo para ver)':''}`;
   } else if(ban){ ban.remove(); }
   const box = document.getElementById('sesionBox');
   if(box){
@@ -5055,7 +5065,7 @@ function iniciarSeguridad(){
   const users = DB.usuarios||[];
   const legacy = loadAuth();
   if(sessionStorage.getItem('cajaOSF_unlocked')==='1'){
-    SESION = { usuario: sessionStorage.getItem('cajaOSF_user')||null, rol: sessionStorage.getItem('cajaOSF_rol')==='lector' ? 'lector' : 'editor', verTodo: sessionStorage.getItem('cajaOSF_vertodo')==='1' };
+    SESION = { usuario: sessionStorage.getItem('cajaOSF_user')||null, rol: sessionStorage.getItem('cajaOSF_rol')==='lector' ? 'lector' : 'editor', verTodo: sessionStorage.getItem('cajaOSF_vertodo')==='1', soloMultas: sessionStorage.getItem('cajaOSF_solomultas')==='1' };
     arrancarApp();
   } else if(users.length){ mostrarPantallaLogin(null);
   } else if(legacy){ mostrarPantallaLogin(legacy);
@@ -5342,7 +5352,7 @@ async function publicarDatosSocios(){
       const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, await pubClave(so.cedula), new TextEncoder().encode(JSON.stringify(v)));
       registros[await pubId(so.cedula)] = { iv:bytesB64(iv), ct:bytesB64(ct) }; n++;
     }
-    const out = { v:1, generado:new Date().toISOString(), registros, convocatorias:(DB.convocatorias||[]).map(cv=>({id:cv.id,tipo:cv.tipo,numero:cv.numero,anio:cv.anio,fecha:cv.fecha,hora:cv.hora,lugar:cv.lugar,orden:cv.orden,nota:cv.nota,creada:cv.creada})) };
+    const out = { v:1, generado:new Date().toISOString(), registros, convocatorias:(DB.convocatorias||[]).filter(cv=>cv.tipo!=='directiva').map(cv=>({id:cv.id,tipo:cv.tipo,numero:cv.numero,anio:cv.anio,fecha:cv.fecha,hora:cv.hora,lugar:cv.lugar,orden:cv.orden,nota:cv.nota,creada:cv.creada})) };
     const blob = new Blob([JSON.stringify(out)], {type:'application/json'});
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'datos-socios.json'; document.body.appendChild(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 1500);
     toast(`Archivo listo: ${n} socio(s)${sinCedula?` (${sinCedula} sin cédula, omitidos)`:''}`);
@@ -5388,7 +5398,7 @@ async function convocatoriasPortal(){
   const mapa = {};
   try{ const pub = await cargarDatosPublicados(); ((pub&&pub.convocatorias)||[]).forEach(cv=>{ mapa[cv.id]=cv; }); }catch(e){}
   (DB.convocatorias||[]).forEach(cv=>{ mapa[cv.id]=cv; });
-  return Object.values(mapa);
+  return Object.values(mapa).filter(cv=>cv.tipo!=='directiva');
 }
 async function portalMarcarConv(){
   const b = document.getElementById('portalBtnConv'); if(!b) return;
@@ -5399,13 +5409,10 @@ async function portalConvocatorias(){
   p.innerHTML = `<div class="portal-wrap portal-sub"><div style="display:flex;gap:8px;justify-content:space-between;margin-bottom:10px"><button class="btn btn-ghost btn-sm" onclick="portalInicio()">← Inicio</button><button class="btn btn-ghost btn-sm" onclick="cerrarSesion()">Salir</button></div><h2 style="margin:0 0 10px">📣 Convocatorias</h2><div id="portalConvBox">Cargando…</div></div>`;
   const lista = convOrdenadas(await convocatoriasPortal());
   const vig = lista.filter(convVigente), pas = lista.filter(x=>!convVigente(x)).slice(0,3);
-  const card = (cv,v)=>`<div class="card ${v?'conv-vigente':''}" style="margin-bottom:12px;padding:14px">
-    <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><strong>${esc(convCodigo(cv))}</strong>${v?'<span class="badge warn">📣 VIGENTE</span>':'<span class="badge neutral">Ya realizada</span>'}</div>
-    <div style="margin:6px 0;font-size:14px">${esc(CONV_TIPOS[cv.tipo]||'')}</div>
-    <div style="font-size:15px"><strong>${fechaLarga(cv.fecha)}</strong>${cv.hora?' · '+esc(cv.hora):''}</div>
-    <div style="font-size:13.5px;margin-top:4px">📍 ${esc(cv.lugar||'—')}</div>
-    <div style="font-size:13px;margin-top:8px"><strong>Orden del día:</strong><ol style="margin:4px 0 0 18px;padding:0">${convListaPuntos(cv).map(x=>`<li>${esc(x)}</li>`).join('')}</ol></div>
-    ${cv.nota?`<div style="font-size:12.5px;margin-top:8px;color:var(--tinta-suave)">${esc(cv.nota)}</div>`:''}</div>`;
+  window._portalConvs = {}; lista.forEach(cv=>{ window._portalConvs[cv.id]=cv; });
+  const card = (cv,v)=>`<div class="${v?'conv-vigente':''}" style="margin-bottom:16px;padding:8px;background:#fff">
+    <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:6px"><span class="badge ${v?'warn':'neutral'}">${v?'📣 VIGENTE':'Ya realizada'}</span><button class="btn btn-sm btn-primary" onclick="printDoc(convDocHTML(window._portalConvs['${cv.id}']))">🖨️ Imprimir / Guardar PDF</button></div>
+    <div style="overflow-x:auto">${convDocHTML(cv)}</div></div>`;
   document.getElementById('portalConvBox').innerHTML =
     (vig.length ? vig.map(cv=>card(cv,true)).join('') : '<p class="empty">No hay una convocatoria vigente por el momento.</p>')
     + (pas.length ? `<h4 style="margin:16px 0 8px">Anteriores</h4>`+pas.map(cv=>card(cv,false)).join('') : '');
